@@ -1,0 +1,18 @@
+*.cf
+*.cfe
+*.mxl
+*.dcs
+*.xsd
+*.bin
+*.png
+*.jpg
+*.svg
+
+# Закрываем тяжелые служебные XML от прямого чтения (агент читает их выжимку через qa_tools.py meta)
+config-dump/**/Templates/**
+config-dump/**/Help/**
+config-dump/**/Rights.xml
+config-dump/**/CommandInterface.xml
+config-dump/**/Forms/**/Ext/Form.xml
+config-dump/**/ConfigDumpInfo.xml
+config-dump/**/Configuration.xml

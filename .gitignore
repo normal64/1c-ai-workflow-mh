@@ -1,0 +1,5 @@
+config-dump/
+input/
+tasks/
+TEST_PLAN.md
+__pycache__/

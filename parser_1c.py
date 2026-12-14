@@ -1,0 +1,697 @@
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PROC_START_RE = re.compile(
+    r"^\s*(?:&[^\n]+\s+)*(Процедура|Функция)\s+([А-Яа-яA-Za-z0-9_]+)\s*\(",
+    re.IGNORECASE,
+)
+PROC_END_RE = re.compile(r"^\s*Конец(Процедуры|Функции)", re.IGNORECASE)
+
+META_TYPE_MAP = {
+    "Справочник": "Catalogs",
+    "Документ": "Documents",
+    "Обработка": "DataProcessors",
+    "Отчет": "Reports",
+    "РегистрСведений": "InformationRegisters",
+    "РегистрНакопления": "AccumulationRegisters",
+    "РегистрБухгалтерии": "AccountingRegisters",
+    "РегистрРасчета": "CalculationRegisters",
+    "ПланВидовХарактеристик": "ChartsOfCharacteristicTypes",
+    "ПланСчетов": "ChartsOfAccounts",
+    "ПланВидовРасчета": "ChartsOfCalculationTypes",
+    "ПланОбмена": "ExchangePlans",
+    "БизнесПроцесс": "BusinessProcesses",
+    "Задача": "Tasks",
+    "ОбщийМодуль": "CommonModules",
+    "ОбщаяФорма": "CommonForms",
+    "ОбщаяКоманда": "CommonCommands",
+    "ЖурналДокументов": "DocumentJournals",
+    "Перечисление": "Enums",
+    "Константа": "Constants",
+    "Роль": "Roles",
+    "ПодпискаНаСобытие": "EventSubscriptions",
+    "РегламентноеЗадание": "ScheduledJobs",
+    "HTTPСервис": "HTTPServices",
+    "WebСервис": "WebServices",
+}
+
+STANDARD_SYNONYMS = {
+    "Number": "Номер",
+    "Date": "Дата",
+    "Posted": "Проведён",
+    "DeletionMark": "Пометка удаления",
+    "Code": "Код",
+    "Description": "Наименование",
+    "Parent": "Родитель",
+    "Owner": "Владелец",
+    "IsFolder": "Это группа",
+    "LineNumber": "Номер строки",
+    "Period": "Период",
+    "Recorder": "Регистратор",
+    "Active": "Активность",
+}
+
+DERIVED_TYPE_RE = re.compile(
+    r"^(Документ|Справочник|Перечисление|РегистрНакопления|РегистрСведений|РегистрБухгалтерии|РегистрРасчета|"
+    r"Обработка|Отчет|ПланВидовХарактеристик|ПланСчетов|ПланВидовРасчета|ПланОбмена|БизнесПроцесс|Задача)"
+    r"(Ссылка|Объект|Менеджер|Список|Выборка|НаборЗаписей|Запись|КлючЗаписи|Константа|Остатки|Обороты|ОстаткиИОбороты)\."
+)
+
+_TEXT_CACHE: dict[tuple[Path, float], str] = {}
+_LINES_CACHE: dict[tuple[Path, float], list[str]] = {}
+_BSL_FILES_CACHE: dict[Path, list[Path]] = {}
+
+
+def clean_bsl(text: str) -> str:
+    return text.replace("\t", "    ")
+
+
+def split_lines(text: str) -> list[str]:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def read_text_auto(path: Path, cache: bool = True) -> str:
+    if cache:
+        resolved = path.resolve()
+        mtime = resolved.stat().st_mtime if resolved.exists() else 0.0
+        key = (resolved, mtime)
+        if key in _TEXT_CACHE:
+            return _TEXT_CACHE[key]
+
+    raw = path.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        res = raw.decode("utf-16")
+    else:
+        try:
+            res = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            res = raw.decode("cp1251", errors="replace")
+
+    if cache:
+        _TEXT_CACHE[key] = res
+    return res
+
+
+def _read_clean_lines(path: Path) -> list[str]:
+    resolved = path.resolve()
+    mtime = resolved.stat().st_mtime if resolved.exists() else 0.0
+    key = (resolved, mtime)
+    if key not in _LINES_CACHE:
+        _LINES_CACHE[key] = split_lines(clean_bsl(read_text_auto(path)))
+    return _LINES_CACHE[key]
+
+
+def _get_all_bsl_files(config_dir: Path) -> list[Path]:
+    resolved = config_dir.resolve()
+    if resolved not in _BSL_FILES_CACHE:
+        _BSL_FILES_CACHE[resolved] = sorted(config_dir.rglob("*.bsl"))
+    return _BSL_FILES_CACHE[resolved]
+
+
+def _child_text(elem: ET.Element, *path: str) -> str:
+    cur = elem
+    for name in path:
+        cur = next((c for c in cur if c.tag.split("}")[-1] == name), None)
+        if cur is None:
+            return ""
+    return (cur.text or "").strip()
+
+
+def _sig_is_export(lines: list[str], idx: int) -> bool:
+    depth, seen, sig = 0, False, []
+    for line in lines[idx - 1 : min(len(lines), idx + 12)]:
+        code = line.split("//")[0]
+        sig.append(code)
+        depth += code.count("(") - code.count(")")
+        seen = seen or ("(" in code)
+        if seen and depth <= 0:
+            break
+    return bool(re.search(r"\)\s*Экспорт\b", " ".join(sig), re.IGNORECASE))
+
+
+def _meta_to_bsl_path(obj_stack: list[str], module_type: str) -> str | None:
+    if not obj_stack:
+        return None
+
+    root_parts = obj_stack[0].split(".")
+    if len(root_parts) < 2:
+        return None
+
+    ru_type, obj_name = root_parts[0], root_parts[1]
+    en_folder = META_TYPE_MAP.get(ru_type)
+    if not en_folder:
+        return None
+
+    if en_folder == "CommonModules":
+        return f"{en_folder}/{obj_name}/Ext/Module.bsl"
+    if en_folder == "CommonForms":
+        return f"{en_folder}/{obj_name}/Ext/Form/Module.bsl"
+    if en_folder == "CommonCommands":
+        return f"{en_folder}/{obj_name}/Ext/CommandModule.bsl"
+
+    form_name = None
+    command_name = None
+    for item in obj_stack[1:]:
+        if ".Форма." in item:
+            form_name = item.split(".Форма.")[-1].split(".")[0]
+        elif ".Команда." in item:
+            command_name = item.split(".Команда.")[-1].split(".")[0]
+
+    if form_name:
+        return f"{en_folder}/{obj_name}/Forms/{form_name}/Ext/Form/Module.bsl"
+    if command_name:
+        return f"{en_folder}/{obj_name}/Commands/{command_name}/Ext/CommandModule.bsl"
+
+    m_low = module_type.lower()
+    if "модуль объекта" in m_low:
+        return f"{en_folder}/{obj_name}/Ext/ObjectModule.bsl"
+    if "модуль менеджера" in m_low:
+        return f"{en_folder}/{obj_name}/Ext/ManagerModule.bsl"
+    if "модуль набора записей" in m_low:
+        return f"{en_folder}/{obj_name}/Ext/RecordSetModule.bsl"
+    if "модуль" in m_low:
+        return f"{en_folder}/{obj_name}/Ext/Module.bsl"
+
+    return None
+
+
+def _collect_new_object_modules(obj_spec: str, config_dir: Path) -> list[str]:
+    parts = obj_spec.split(".")
+    if len(parts) < 2:
+        return []
+    ru_type, obj_name = parts[0], parts[1]
+    en_folder = META_TYPE_MAP.get(ru_type)
+    if not en_folder:
+        return []
+
+    if ".Форма." in obj_spec:
+        form_name = obj_spec.split(".Форма.")[-1].split(".")[0]
+        obj_dir = config_dir / en_folder / obj_name / "Forms" / form_name
+    else:
+        obj_dir = config_dir / en_folder / obj_name
+
+    if not obj_dir.exists():
+        return []
+
+    return [p.relative_to(config_dir).as_posix() for p in sorted(obj_dir.rglob("*.bsl"))]
+
+
+def _norm_code(s: str) -> str:
+    s = s.strip()
+    if s.startswith(("< ", "> ")):
+        s = s[2:].strip()
+    if s.startswith('"') and s.endswith('"'):
+        s = s[1:-1]
+    return " ".join(s.replace("·", " ").replace("\t", " ").split())
+
+
+def _is_meaningful_diff_block(diff_lines: list[str]) -> bool:
+    if not diff_lines:
+        return True
+    old_c, new_c = [], []
+    for dl in diff_lines:
+        s = dl.strip()
+        if s.startswith("< "):
+            val = _norm_code(s)
+            if val:
+                old_c.append(val)
+        elif s.startswith("> "):
+            val = _norm_code(s)
+            if val:
+                new_c.append(val)
+        elif s.startswith('"'):
+            val = _norm_code(s)
+            if val:
+                new_c.append(val)
+    return old_c != new_c
+
+
+def _range_matches_dump(
+    bsl_rel: str,
+    range_kind: str,
+    s_l: int,
+    e_l: int,
+    diff_lines: list[str],
+    config_dir: Path,
+) -> bool:
+    bsl_path = config_dir / bsl_rel
+    if not bsl_path.exists():
+        return False
+
+    if range_kind == "Изменено":
+        return True
+
+    dump_lines = _read_clean_lines(bsl_path)
+    sample = []
+    for dl in diff_lines:
+        st = dl.strip()
+        if st.startswith(("> ", "< ", '"')):
+            v = _norm_code(st)
+            if len(v) >= 6:
+                sample.append(v)
+
+    if not sample:
+        return range_kind != "Объект присутствует только в первой конфигурации"
+
+    window = {_norm_code(ln) for ln in dump_lines[max(0, s_l - 3) : min(len(dump_lines), e_l + 3)]}
+    matches = sum(1 for s in sample if s in window)
+
+    if range_kind == "Объект присутствует только в первой конфигурации":
+        return matches == len(sample)
+
+    return True
+
+
+def parse_diff(diff_path: Path, config_dir: Path) -> tuple[dict[str, list[int]], list[str]]:
+    changes: dict[str, list[int]] = {}
+    meta_changes: list[str] = []
+    if not diff_path.exists():
+        return changes, meta_changes
+
+    text = read_text_auto(diff_path)
+    lines = split_lines(text)
+
+    if any(line.startswith("+++ ") for line in lines[:50]):
+        current_file = None
+        new_line_num = 0
+        for line in lines:
+            if line.startswith("+++ "):
+                raw_path = line[4:].strip().split("\t")[0]
+                raw_path = re.sub(r"^(b/|config-dump/)", "", raw_path)
+                current_file = raw_path.replace("\\", "/")
+                if current_file.endswith(".bsl"):
+                    changes.setdefault(current_file, [])
+                else:
+                    current_file = None
+            elif line.startswith("@@ ") and current_file:
+                m = re.search(r"\+(\d+)", line)
+                if m:
+                    new_line_num = int(m.group(1))
+            elif current_file:
+                if line.startswith("+") and not line.startswith("+++"):
+                    changes[current_file].append(new_line_num)
+                    new_line_num += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    changes[current_file].append(new_line_num)
+                else:
+                    new_line_num += 1
+        return {k: sorted(set(v)) for k, v in changes.items() if v}, meta_changes
+
+    stack: list[tuple[int, str]] = []
+    current_bsl: str | None = None
+    in_help = False
+    pending_meta_node: str | None = None
+    pending_meta_indent: int = -1
+    pending_meta_details: list[str] = []
+    pending_range: tuple[str, int, int] | None = None
+    pending_range_lines: list[str] = []
+
+    def flush_range() -> None:
+        nonlocal pending_range, pending_range_lines
+        if pending_range and current_bsl:
+            r_kind, s_l, e_l = pending_range
+            if _is_meaningful_diff_block(pending_range_lines):
+                if _range_matches_dump(current_bsl, r_kind, s_l, e_l, pending_range_lines, config_dir):
+                    changes[current_bsl].extend(range(s_l, e_l + 1))
+                elif r_kind == "Объект присутствует только в первой конфигурации":
+                    meta_changes.append(
+                        f"Удалён фрагмент кода в `{current_bsl}` (строки {s_l}–{e_l} в исходной версии)"
+                    )
+        pending_range = None
+        pending_range_lines = []
+
+    def flush_meta() -> None:
+        nonlocal pending_meta_node, pending_meta_indent, pending_meta_details
+        if pending_meta_node:
+            if pending_meta_node.startswith("Роль."):
+                short_details = [
+                    d for d in pending_meta_details
+                    if any(k in d for k in ("Интерактивное удаление", "История данных", "-->", "<--"))
+                ]
+                summary = " | ".join(short_details[:6])
+                if len(short_details) > 6:
+                    summary += f" ... (ещё {len(short_details) - 6} изм.)"
+                meta_changes.append(
+                    f"Изменена роль `{pending_meta_node}`" + (f": {summary}" if summary else "")
+                )
+            elif pending_meta_details:
+                meta_changes.append(f"`{pending_meta_node}`: " + " | ".join(pending_meta_details))
+            else:
+                meta_changes.append(f"`{pending_meta_node}`")
+        pending_meta_node = None
+        pending_meta_indent = -1
+        pending_meta_details = []
+
+    node_re = re.compile(r"^(\t*)\-\s+(\*\*\*|\-\->|<\-\-|\^)\s*(.+)$")
+    mod_re = re.compile(r"^(\t*)\-\s+(Модуль(?:\s+[А-Яа-яA-Za-z]+)*)\s+\-\s+Различаются значения", re.IGNORECASE)
+    range_re = re.compile(
+        r"^\t*(Изменено|Объект присутствует только во второй конфигурации|Объект присутствует только в первой конфигурации):\s*(\d+)\s*\-\s*(\d+)"
+    )
+    meta_diff_val_re = re.compile(r"^\t*(<\-\-|\-\->)\s*(.+)$")
+
+    for line in lines:
+        if not line.strip():
+            continue
+
+        m_node = node_re.match(line)
+        if m_node:
+            flush_range()
+            indent = len(m_node.group(1))
+            marker = m_node.group(2)
+            label = m_node.group(3).strip()
+
+            if pending_meta_node and indent <= pending_meta_indent:
+                flush_meta()
+
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            stack.append((indent, label))
+
+            current_bsl = None
+            in_help = any("Справочная информация" in item[1] for item in stack)
+            if in_help:
+                continue
+
+            if pending_meta_node and indent > pending_meta_indent:
+                if marker in ("-->", "<--"):
+                    pending_meta_details.append(f"{marker} {label}")
+                elif marker == "***":
+                    pending_meta_details.append(f"[{label}]")
+                continue
+
+            if marker == "<--":
+                if DERIVED_TYPE_RE.match(label):
+                    continue
+                parts_lbl = label.split(".")
+                if len(parts_lbl) == 2 and not label.startswith("Конфигурация."):
+                    new_mods = _collect_new_object_modules(label, config_dir)
+                    if new_mods:
+                        for bsl_rel in new_mods:
+                            changes[bsl_rel] = [-1]
+                    else:
+                        meta_changes.append(f"Новый объект метаданных: `{label}`")
+                elif ".Форма." in label and len(parts_lbl) == 4:
+                    new_mods = _collect_new_object_modules(label, config_dir)
+                    for bsl_rel in new_mods:
+                        changes[bsl_rel] = [-1]
+                    meta_changes.append(f"Добавлена форма: `{label}`")
+                elif any(x in label for x in (".Реквизит.", ".Измерение.", ".Ресурс.", ".ТабличнаяЧасть.", ".ЗначениеПеречисления.")):
+                    meta_changes.append(f"Добавлен элемент метаданных: `{label}`")
+                elif label.startswith("Реквизит - ") and len(stack) >= 3:
+                    parent_ctx = " -> ".join(x[1] for x in stack[1:-1] if "Конфигурация." not in x[1])
+                    meta_changes.append(f"Добавлен реквизит формы ({parent_ctx}): `{label}`")
+            elif marker == "***":
+                if (
+                    any(x in label for x in (".Реквизит.", ".Измерение.", ".Ресурс.", ".ТабличнаяЧасть."))
+                    or label.startswith("Реквизит - ")
+                    or label.startswith("Роль.")
+                ):
+                    pending_meta_node = label
+                    pending_meta_indent = indent
+            continue
+
+        m_mod = mod_re.match(line)
+        if m_mod:
+            flush_range()
+            flush_meta()
+            indent = len(m_mod.group(1))
+            mod_name = m_mod.group(2)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+
+            obj_stack = [
+                item[1]
+                for item in stack
+                if not item[1].startswith("Конфигурация.") and item[1] != "Справочная информация"
+            ]
+            current_bsl = _meta_to_bsl_path(obj_stack, mod_name)
+            if current_bsl:
+                changes.setdefault(current_bsl, [])
+            continue
+
+        if pending_meta_node:
+            m_val = meta_diff_val_re.match(line)
+            if m_val:
+                pending_meta_details.append(f"{m_val.group(1)} {m_val.group(2).strip()}")
+                continue
+
+        if current_bsl and not in_help:
+            m_rng = range_re.match(line)
+            if m_rng:
+                flush_range()
+                pending_range = (m_rng.group(1), int(m_rng.group(2)), int(m_rng.group(3)))
+            elif pending_range is not None:
+                pending_range_lines.append(line)
+
+    flush_range()
+    flush_meta()
+    cleaned_changes = {
+        k: ([-1] if -1 in v else sorted(set(v)))
+        for k, v in changes.items()
+        if v
+    }
+    dedup_meta = list(dict.fromkeys(meta_changes))
+    return cleaned_changes, dedup_meta
+
+
+def extract_affected_procedures(bsl_path: Path, changed_lines: list[int]) -> list[dict]:
+    if not bsl_path.exists():
+        return []
+
+    lines = _read_clean_lines(bsl_path)
+
+    if changed_lines == [-1]:
+        preview_lines = lines[:250]
+        code_slice = "\n".join(f"> {i}: {line}" for i, line in enumerate(preview_lines, start=1))
+        if len(lines) > 250:
+            code_slice += f"\n... (ещё {len(lines) - 250} строк нового модуля)"
+        return [{"name": "НовыйМодульЦеликом", "start": 1, "end": len(preview_lines), "code": code_slice, "is_export": True}]
+
+    blocks = []
+    in_proc = False
+    proc_name = ""
+    proc_start = 0
+    is_export = False
+
+    for idx, line in enumerate(lines, start=1):
+        m_start = PROC_START_RE.match(line)
+        if m_start and not in_proc:
+            in_proc = True
+            proc_name = m_start.group(2)
+            proc_start = idx
+            is_export = _sig_is_export(lines, idx)
+            if proc_start > 1 and lines[proc_start - 2].strip().startswith("&"):
+                proc_start -= 1
+        elif PROC_END_RE.match(line) and in_proc:
+            proc_end = idx
+            if any(proc_start <= cl <= proc_end for cl in changed_lines):
+                total_len = proc_end - proc_start + 1
+                if total_len > 120:
+                    first_chg = min(cl for cl in changed_lines if proc_start <= cl <= proc_end)
+                    last_chg = max(cl for cl in changed_lines if proc_start <= cl <= proc_end)
+                    s = max(proc_start, first_chg - 25)
+                    e = min(proc_end, last_chg + 35)
+                    header_end = min(proc_start + 14, s - 1)
+                    code_parts = []
+                    if header_end >= proc_start:
+                        code_parts.extend(f"  {i}: {lines[i - 1]}" for i in range(proc_start, header_end + 1))
+                        if s - header_end - 1 > 0:
+                            code_parts.append(f"  ... [пропущено {s - header_end - 1} строк] ...")
+                    code_parts.extend(
+                        f"{'>' if i in changed_lines else ' '} {i}: {lines[i - 1]}"
+                        for i in range(s, e + 1)
+                    )
+                    code_slice = "\n".join(code_parts)
+                else:
+                    s, e = proc_start, proc_end
+                    code_slice = "\n".join(
+                        f"{'>' if i in changed_lines else ' '} {i}: {lines[i - 1]}"
+                        for i in range(proc_start, proc_end + 1)
+                    )
+                blocks.append({
+                    "name": proc_name,
+                    "start": s,
+                    "end": e,
+                    "code": code_slice,
+                    "is_export": is_export,
+                })
+            in_proc = False
+
+    if not blocks and changed_lines:
+        s = max(1, min(changed_lines) - 18)
+        e = min(len(lines), max(changed_lines) + 18)
+        code_slice = "\n".join(
+            f"{'>' if i in changed_lines else ' '} {i}: {lines[i - 1]}" for i in range(s, e + 1)
+        )
+        blocks.append({"name": "МодульВнеПроцедур", "start": s, "end": e, "code": code_slice, "is_export": False})
+
+    return blocks
+
+
+def find_reverse_dependencies(
+    procs: list, exclude_file: Path, config_dir: Path, limit: int = 25
+) -> list[str]:
+    valid_names = []
+    for p in procs:
+        if isinstance(p, dict):
+            if p.get("is_export") and p.get("name") not in ("МодульВнеПроцедур", "НовыйМодульЦеликом"):
+                valid_names.append(p["name"])
+        elif isinstance(p, str) and p not in ("МодульВнеПроцедур", "НовыйМодульЦеликом"):
+            valid_names.append(p)
+
+    if not valid_names:
+        return []
+
+    parts = exclude_file.relative_to(config_dir).parts
+    prefix = f"{parts[1]}\\." if len(parts) >= 2 and parts[0] == "CommonModules" else ""
+
+    pattern = re.compile(
+        r"\b" + prefix + r"(" + "|".join(re.escape(n) for n in valid_names) + r")\s*\(",
+        re.IGNORECASE,
+    )
+    refs = []
+    exclude_resolved = exclude_file.resolve()
+
+    for bsl_file in _get_all_bsl_files(config_dir):
+        if bsl_file.resolve() == exclude_resolved:
+            continue
+        content = read_text_auto(bsl_file, cache=False)
+        if not pattern.search(content):
+            continue
+        for line_no, line in enumerate(split_lines(content), start=1):
+            if line.strip().startswith("//"):
+                continue
+            if pattern.search(line) and not PROC_START_RE.match(line):
+                rel = bsl_file.relative_to(config_dir).as_posix()
+                refs.append(f"`{rel}:{line_no}` -> `{line.strip()}`")
+                if len(refs) >= limit:
+                    return refs
+    return refs
+
+
+def parse_object_metadata(bsl_rel_path: str, config_dir: Path) -> dict:
+    meta = {
+        "synonym": "",
+        "required_fields": [],
+        "registers": [],
+        "form_elements": [],
+        "validation_checks": [],
+    }
+    parts = Path(bsl_rel_path).parts
+    base_idx = 2 if len(parts) > 2 and parts[0] == "Extensions" else 0
+    if len(parts) <= base_idx + 1:
+        return meta
+
+    obj_name = parts[base_idx + 1]
+    obj_dir = config_dir.joinpath(*parts[: base_idx + 2])
+    obj_xml = config_dir.joinpath(*parts[: base_idx + 1], f"{obj_name}.xml")
+
+    field_synonyms: dict[str, str] = dict(STANDARD_SYNONYMS)
+
+    if obj_xml.exists():
+        try:
+            root = ET.parse(obj_xml).getroot()
+            obj_node = root[0] if len(root) > 0 else root
+            obj_props = next((c for c in obj_node if c.tag.split("}")[-1] == "Properties"), None)
+            if obj_props is not None:
+                meta["synonym"] = _child_text(obj_props, "Synonym", "item", "content")
+                reg_records = next((c for c in obj_props if c.tag.split("}")[-1] == "RegisterRecords"), None)
+                if reg_records is not None:
+                    for item in reg_records.findall(".//{*}Item"):
+                        if item.text and item.text.strip():
+                            meta["registers"].append(item.text.strip())
+
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag in ("Attribute", "Dimension", "Resource", "TabularSection"):
+                    props = next((c for c in elem if c.tag.split("}")[-1] == "Properties"), elem)
+                    f_name = _child_text(props, "Name")
+                    f_syn = _child_text(props, "Synonym", "item", "content") or f_name
+                    fill_val = _child_text(props, "FillChecking")
+                    type_el = next((c for c in props if c.tag.split("}")[-1] == "Type"), None)
+                    types = [t.text.strip() for t in type_el.findall(".//{*}Type") if t.text and t.text.strip()] if type_el is not None else []
+
+                    if f_name:
+                        field_synonyms[f_name] = f_syn
+
+                    if tag == "Attribute" and fill_val == "ShowError":
+                        meta["required_fields"].append(
+                            f"{f_syn} (`{f_name}`, типы: {', '.join(types)})"
+                        )
+        except ET.ParseError:
+            pass
+
+    target_form_dir = None
+    if "Forms" in parts:
+        f_idx = parts.index("Forms")
+        if len(parts) > f_idx + 1:
+            target_form_dir = config_dir.joinpath(*parts[: f_idx + 2])
+
+    form_xmls = list(target_form_dir.rglob("Form.xml")) if target_form_dir else list(obj_dir.rglob("Form.xml"))[:3]
+
+    tracked_tags = ("InputField", "CheckBoxField", "Button", "RadioButtonField", "Table", "SpreadSheetDocumentField")
+    for f_xml in form_xmls:
+        try:
+            f_root = ET.parse(f_xml).getroot()
+            cmd_titles: dict[str, str] = {}
+            for elem in f_root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag == "Attribute":
+                    a_name = elem.attrib.get("name", "")
+                    t_val = _child_text(elem, "Title", "item", "content")
+                    if a_name and t_val:
+                        field_synonyms[a_name] = t_val
+                elif tag == "Command":
+                    c_name = elem.attrib.get("name", "")
+                    t_val = _child_text(elem, "Title", "item", "content")
+                    if c_name and t_val:
+                        cmd_titles[c_name] = t_val
+
+            for elem in f_root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag in tracked_tags:
+                    name_attr = elem.attrib.get("name", "")
+                    title = _child_text(elem, "Title", "item", "content")
+                    dpath = _child_text(elem, "DataPath")
+                    cmd_name = _child_text(elem, "CommandName")
+
+                    if not title and cmd_name:
+                        title = cmd_titles.get(cmd_name.split(".")[-1], "")
+                    if not title and dpath:
+                        title = field_synonyms.get(dpath.split(".")[-1], "")
+
+                    is_ro = _child_text(elem, "ReadOnly").lower() == "true"
+                    ro_mark = " [Только просмотр]" if is_ro else ""
+
+                    if title or dpath or cmd_name:
+                        disp_title = f"«{title}»" if title else "«(без заголовка)»"
+                        ref = f"Путь: `{dpath}`" if dpath else (f"Команда: `{cmd_name}`" if cmd_name else "")
+                        suffix = f"{ref}, Имя: `{name_attr}`" if ref else f"Имя: `{name_attr}`"
+                        meta["form_elements"].append(f"{tag}: {disp_title}{ro_mark} ({suffix})")
+        except ET.ParseError:
+            pass
+    meta["form_elements"] = list(dict.fromkeys(meta["form_elements"]))[:60]
+
+    obj_module = obj_dir / "Ext" / "ObjectModule.bsl"
+    if obj_module.exists():
+        mod_text = clean_bsl(read_text_auto(obj_module))
+        for proc_name in ("ОбработкаПроверкиЗаполнения", "ПередЗаписью", "ОбработкаПроведения"):
+            m = re.search(
+                rf"Процедура\s+{proc_name}\s*\(.*?КонецПроцедуры",
+                mod_text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if m:
+                for chk in re.finditer(
+                    r"Если\s+([^\n]+).*?(?:Отказ\s*=\s*Истина|СообщитьПользователю\([^;]+Отказ)",
+                    m.group(0),
+                    re.IGNORECASE | re.DOTALL,
+                ):
+                    cond = " ".join(chk.group(1).split())
+                    meta["validation_checks"].append(f"[{proc_name}] Условие проверки: `{cond}`")
+
+    return meta
