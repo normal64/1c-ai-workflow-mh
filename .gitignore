@@ -1,7 +1,5 @@
 config-dump/*
 !config-dump/.gitkeep
-input/
-tasks/
 TEST_PLAN.md
 __pycache__/
 qa_work/*
