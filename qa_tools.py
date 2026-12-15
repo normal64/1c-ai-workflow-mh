@@ -38,6 +38,49 @@ def _normalize_bsl_rel(raw_path: str) -> str:
     return clean
 
 
+def _print_meta(rel_path: str) -> None:
+    meta = parse_object_metadata(rel_path, CONFIG_DIR)
+    print(f"# Метаданные и UI: `{rel_path}`")
+    print(f"**Синоним объекта:** {meta['synonym'] or 'Не определён'}")
+    print(f"**Движения по регистрам:** {', '.join(meta['registers']) if meta['registers'] else 'Нет'}\n")
+
+    print("## 1. Обязательные реквизиты (FillChecking = ShowError)")
+    print("\n".join(f"- {r}" for r in meta["required_fields"]) or "- Нет")
+
+    print("\n## 2. Бизнес-проверки в модуле объекта (условия отказа)")
+    print("\n".join(f"- {c}" for c in meta["validation_checks"]) or "- Не найдены")
+
+    print("\n## 3. Элементы формы (русские заголовки для инструкций)")
+    print("\n".join(f"- {e}" for e in meta["form_elements"]) or "- Формы не найдены")
+
+
+def _print_diff_and_callers(rel_path: str, include_callers: bool = False) -> None:
+    full_path = CONFIG_DIR / rel_path
+    if not full_path.exists():
+        print(f"ERROR: Файл не найден: config-dump/{rel_path}")
+        raise SystemExit(1)
+
+    diff_file = _get_diff_file()
+    diff_data, _ = parse_diff(diff_file, CONFIG_DIR)
+    changed_lines = diff_data.get(rel_path)
+
+    if not changed_lines:
+        print(f"\nINFO: В файле `{rel_path}` нет зафиксированных изменений в diff.")
+        return
+
+    procs = extract_affected_procedures(full_path, changed_lines)
+
+    if include_callers:
+        refs = find_reverse_dependencies(procs, full_path, CONFIG_DIR, limit=25)
+        print(f"\n## 4. Точки вызова изменённых процедур (регресс)")
+        print("\n".join(f"- {r}" for r in refs) or "- Вызовов в других модулях не найдено")
+
+    print(f"\n# Изменённый код: `{rel_path}` (строки с `>` изменены)\n")
+    for p in procs:
+        print(f"## `{p['name']}` (строки {p['start']}–{p['end']})")
+        print(f"```bsl\n{p['code']}\n```\n")
+
+
 def cmd_summary(_args: argparse.Namespace) -> None:
     diff_file = _get_diff_file()
     diff_data, meta_changes = parse_diff(diff_file, CONFIG_DIR)
@@ -65,44 +108,20 @@ def cmd_summary(_args: argparse.Namespace) -> None:
         print(f"- **{rel_path}** ({syn}) — затронуты процедуры: {proc_names}")
 
 
+def cmd_inspect(args: argparse.Namespace) -> None:
+    rel_path = _normalize_bsl_rel(args.path)
+    _print_meta(rel_path)
+    _print_diff_and_callers(rel_path, include_callers=True)
+
+
 def cmd_diff_code(args: argparse.Namespace) -> None:
     rel_path = _normalize_bsl_rel(args.path)
-    full_path = CONFIG_DIR / rel_path
-    if not full_path.exists():
-        print(f"ERROR: Файл не найден: config-dump/{rel_path}")
-        raise SystemExit(1)
-
-    diff_file = _get_diff_file()
-    diff_data, _ = parse_diff(diff_file, CONFIG_DIR)
-    changed_lines = diff_data.get(rel_path)
-
-    if not changed_lines:
-        print(f"INFO: В файле `{rel_path}` нет зафиксированных изменений в diff.")
-        return
-
-    procs = extract_affected_procedures(full_path, changed_lines)
-    print(f"# Изменённый код: `{rel_path}` (строки с `>` изменены)\n")
-    for p in procs:
-        print(f"## `{p['name']}` (строки {p['start']}–{p['end']})")
-        print(f"```bsl\n{p['code']}\n```\n")
+    _print_diff_and_callers(rel_path, include_callers=False)
 
 
 def cmd_meta(args: argparse.Namespace) -> None:
     rel_path = _normalize_bsl_rel(args.path)
-    meta = parse_object_metadata(rel_path, CONFIG_DIR)
-
-    print(f"# Метаданные и UI: `{rel_path}`")
-    print(f"**Синоним объекта:** {meta['synonym'] or 'Не определён'}")
-    print(f"**Движения по регистрам:** {', '.join(meta['registers']) if meta['registers'] else 'Нет'}\n")
-
-    print("## 1. Обязательные реквизиты (FillChecking = ShowError)")
-    print("\n".join(f"- {r}" for r in meta["required_fields"]) or "- Нет")
-
-    print("\n## 2. Бизнес-проверки в модуле объекта (условия отказа)")
-    print("\n".join(f"- {c}" for c in meta["validation_checks"]) or "- Не найдены")
-
-    print("\n## 3. Элементы формы (русские заголовки для инструкций)")
-    print("\n".join(f"- {e}" for e in meta["form_elements"]) or "- Формы не найдены")
+    _print_meta(rel_path)
 
 
 def cmd_callers(args: argparse.Namespace) -> None:
@@ -189,8 +208,12 @@ def main() -> None:
     p_sum = sub.add_parser("summary", help="Сводка изменённых модулей и метаданных")
     p_sum.set_defaults(func=cmd_summary)
 
+    p_insp = sub.add_parser("inspect", help="Пакетный вывод: метаданные + точки вызова + изменённый код модуля")
+    p_insp.add_argument("path", help="Относительный путь к .bsl")
+    p_insp.set_defaults(func=cmd_inspect)
+
     p_diff = sub.add_parser("diff-code", help="Изменённые процедуры модуля с пометками >")
-    p_diff.add_argument("path", help="Относительный путь к .bsl (например, Catalogs/Номенклатура/Ext/ObjectModule.bsl)")
+    p_diff.add_argument("path", help="Относительный путь к .bsl")
     p_diff.set_defaults(func=cmd_diff_code)
 
     p_meta = sub.add_parser("meta", help="Реквизиты, движения, проверки и русские заголовки UI")
@@ -209,7 +232,7 @@ def main() -> None:
     p_read.set_defaults(func=cmd_read_proc)
 
     p_raw = sub.add_parser("diff-raw", help="Поиск сырых изменений в diff.txt (запросы списков, реквизиты)")
-    p_raw.add_argument("query", help="Строка для поиска (например, СписокНоменклатура)")
+    p_raw.add_argument("query", help="Строка для поиска")
     p_raw.add_argument("--context", type=int, default=35, help="Сколько строк показывать после совпадения")
     p_raw.set_defaults(func=cmd_diff_raw)
 
