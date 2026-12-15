@@ -6,7 +6,7 @@ PROC_START_RE = re.compile(
     r"^\s*(?:&[^\n]+\s+)*(Процедура|Функция)\s+([А-Яа-яA-Za-z0-9_]+)\s*\(",
     re.IGNORECASE,
 )
-PROC_END_RE = re.compile(r"^\s*Конец(Процедуры|Функции)", re.IGNORECASE)
+PROC_END_RE = re.compile(r"^\s*Конец(Процедуры|Функции)\b", re.IGNORECASE)
 
 META_TYPE_MAP = {
     "Справочник": "Catalogs",
@@ -84,6 +84,11 @@ DERIVED_TYPE_RE = re.compile(
     r"(Ссылка|Объект|Менеджер|Список|Выборка|НаборЗаписей|Запись|КлючЗаписи|Константа|Остатки|Обороты|ОстаткиИОбороты)\."
 )
 
+SET_ACTION_RE = re.compile(
+    r'\.УстановитьДействие\s*\(\s*"([^"]+)"\s*,\s*"([А-Яа-яA-Za-z0-9_]+)"',
+    re.IGNORECASE,
+)
+
 _TEXT_CACHE: dict[tuple[Path, float], str] = {}
 _LINES_CACHE: dict[tuple[Path, float], list[str]] = {}
 _BSL_FILES_CACHE: dict[Path, list[Path]] = {}
@@ -156,7 +161,28 @@ def _sig_is_export(lines: list[str], idx: int) -> bool:
     return bool(re.search(r"\)\s*Экспорт\b", " ".join(sig), re.IGNORECASE))
 
 
-def _meta_to_bsl_path(obj_stack: list[str], module_type: str) -> str | None:
+def _resolve_extension_prefix(ext_name: str, config_dir: Path) -> str:
+    ext_root = config_dir / "Extensions"
+    if not ext_root.exists():
+        return f"Extensions/{ext_name}/"
+
+    direct = ext_root / ext_name
+    if direct.exists():
+        return f"Extensions/{ext_name}/"
+
+    for cfg_xml in ext_root.glob("*/Configuration.xml"):
+        try:
+            root = ET.parse(cfg_xml).getroot()
+            name_val = _child_text(root[0], "Properties", "Name") if len(root) > 0 else ""
+            if name_val.lower() == ext_name.lower():
+                return f"Extensions/{cfg_xml.parent.name}/"
+        except ET.ParseError:
+            pass
+
+    return f"Extensions/{ext_name}/"
+
+
+def _meta_to_bsl_path(obj_stack: list[str], module_type: str, config_dir: Path | None = None) -> str | None:
     if not obj_stack:
         return None
 
@@ -165,7 +191,10 @@ def _meta_to_bsl_path(obj_stack: list[str], module_type: str) -> str | None:
     if work_stack[0].startswith("Расширение."):
         ext_parts = work_stack[0].split(".")
         if len(ext_parts) >= 2:
-            prefix = f"Extensions/{ext_parts[1]}/"
+            if config_dir is not None:
+                prefix = _resolve_extension_prefix(ext_parts[1], config_dir)
+            else:
+                prefix = f"Extensions/{ext_parts[1]}/"
         work_stack = work_stack[1:]
         if not work_stack:
             return None
@@ -423,7 +452,10 @@ def parse_diff(
         pending_meta_details = []
 
     node_re = re.compile(r"^([ \t]*)-[ \t]+(\*\*\*|-->|<--|\^)[ \t]*(.+)$")
-    mod_re = re.compile(r"^([ \t]*)-[ \t]+(Модуль(?:[ \t]+[А-Яа-яA-Za-z]+)*)[ \t]+-[ \t]+Различаются значения", re.IGNORECASE)
+    mod_re = re.compile(
+        r"^([ \t]*)-[ \t]+(?:<--[ \t]+)?(Модуль(?:[ \t]+[А-Яа-яA-Za-z]+)*)(?:[ \t]+-[ \t]+Различаются значения)?$",
+        re.IGNORECASE,
+    )
     range_re = re.compile(
         r"^[ \t]*(Изменено|Объект присутствует только во второй конфигурации|Объект присутствует только в первой конфигурации):[ \t]*(\d+)[ \t]*-[ \t]*(\d+)"
     )
@@ -443,15 +475,16 @@ def parse_diff(
             while stack and stack[-1][0] >= indent:
                 stack.pop()
 
-            # ВАЖНО: в отчёте 1С заголовок "Конфигурация.<Имя>" (отступ 8) содержит вложенные объекты
-            # с отступом 16, поэтому убираем корневой узел "Конфигурация.*", если за ним идёт объект
             obj_stack = [item[1] for item in stack if item[1] != "Справочная информация"]
             if len(obj_stack) > 1 and obj_stack[0].startswith("Конфигурация."):
                 obj_stack = obj_stack[1:]
 
-            current_bsl = _meta_to_bsl_path(obj_stack, mod_name)
+            current_bsl = _meta_to_bsl_path(obj_stack, mod_name, config_dir)
             if current_bsl:
-                changes.setdefault(current_bsl, [])
+                if "<--" in line:
+                    changes[current_bsl] = [-1]
+                else:
+                    changes.setdefault(current_bsl, [])
             continue
 
         m_node = node_re.match(line)
@@ -610,8 +643,20 @@ def extract_affected_procedures(bsl_path: Path, changed_lines: list[int]) -> lis
         c for c in changed_lines if c > 0 and not any(a <= c <= b for a, b in all_ranges)
     )
     if orphan_lines:
-        s = max(1, orphan_lines[0] - 8)
-        e = min(len(lines), orphan_lines[-1] + 8)
+        first_orphan = orphan_lines[0]
+        last_orphan = orphan_lines[-1]
+        s = 1
+        for _, p_end in all_ranges:
+            if p_end < first_orphan:
+                s = p_end + 1
+        e = len(lines)
+        for p_start, _ in all_ranges:
+            if p_start > last_orphan:
+                e = p_start - 1
+                break
+        if e - s > 60:
+            s = max(s, first_orphan - 15)
+            e = min(e, last_orphan + 15)
         code_slice = "\n".join(
             f"{'>' if i in orphan_lines else ' '} {i}: {lines[i - 1]}" for i in range(s, e + 1)
         )
@@ -662,6 +707,24 @@ def find_reverse_dependencies(
     return refs, "ok" if refs else "not_found"
 
 
+def _find_object_xml(parent_dir: Path, obj_name: str) -> Path | None:
+    direct = parent_dir / f"{obj_name}.xml"
+    if direct.exists():
+        return direct
+    if not parent_dir.exists():
+        return None
+    for xml_file in sorted(parent_dir.glob("*.xml")):
+        try:
+            root = ET.parse(xml_file).getroot()
+            obj_node = root[0] if len(root) > 0 else root
+            name_val = _child_text(obj_node, "Properties", "Name")
+            if name_val.lower() == obj_name.lower():
+                return xml_file
+        except ET.ParseError:
+            pass
+    return None
+
+
 def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = False) -> dict:
     meta = {
         "synonym": "",
@@ -679,11 +742,11 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
 
     obj_name = parts[base_idx + 1]
     obj_dir = config_dir.joinpath(*parts[: base_idx + 2])
-    obj_xml = config_dir.joinpath(*parts[: base_idx + 1], f"{obj_name}.xml")
+    obj_xml = _find_object_xml(config_dir.joinpath(*parts[: base_idx + 1]), obj_name)
 
     field_synonyms: dict[str, str] = dict(STANDARD_SYNONYMS)
 
-    if obj_xml.exists():
+    if obj_xml is not None and obj_xml.exists():
         try:
             root = ET.parse(obj_xml).getroot()
             obj_node = root[0] if len(root) > 0 else root
@@ -813,6 +876,17 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
         except ET.ParseError:
             pass
 
+    bsl_full = config_dir / bsl_rel_path
+    if bsl_full.exists():
+        for line in _read_clean_lines(bsl_full):
+            m_act = SET_ACTION_RE.search(line)
+            if m_act:
+                ev_raw, handler = m_act.group(1), m_act.group(2)
+                ru_ev = EVENT_SYNONYMS.get(ev_raw, ev_raw)
+                meta["proc_ui_bindings"].setdefault(handler, []).append(
+                    f"программная привязка `УстановитьДействие` («{ru_ev}»)"
+                )
+
     dedup_elements = list(dict.fromkeys(meta["form_elements"]))
     meta["form_elements_total"] = len(dedup_elements)
     meta["form_elements"] = dedup_elements[:80]
@@ -827,7 +901,11 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
                 cur_proc = m_p.group(2)
             elif PROC_END_RE.match(line):
                 cur_proc = ""
-            if cur_proc and re.search(r"\b(Отказ\s*=\s*Истина|ВызватьИсключение)\b", line, re.IGNORECASE):
+            if cur_proc and re.search(
+                r"\b(Отказ\s*=\s*Истина|ВызватьИсключение|СообщитьПользователю)\b",
+                line,
+                re.IGNORECASE,
+            ):
                 s = max(0, idx - 4)
                 e = min(len(mod_lines), idx + 2)
                 snippet = " / ".join(ln.strip() for ln in mod_lines[s:e] if ln.strip() and not ln.strip().startswith("//"))

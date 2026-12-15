@@ -124,12 +124,6 @@ def cmd_summary(_args: argparse.Namespace) -> None:
     rel_diff = diff_file.relative_to(BASE_DIR).as_posix()
     print(f"# Сводка изменений конфигурации (источник: `{rel_diff}`)\n")
 
-    if meta_changes:
-        print("## Изменения метаданных, форм и ролей")
-        for mc in meta_changes:
-            print(f"- {mc}")
-        print()
-
     print("## Изменённые модули (.bsl)")
     for rel_path, changed_lines in diff_data.items():
         full_path = CONFIG_DIR / rel_path
@@ -138,6 +132,15 @@ def cmd_summary(_args: argparse.Namespace) -> None:
         proc_names = ", ".join(f"`{p['name']}`" for p in procs) or "нет"
         syn = meta["synonym"] or "Модуль"
         print(f"- **{rel_path}** ({syn}) — затронуты процедуры: {proc_names}")
+
+    if meta_changes:
+        print("\n## Изменения метаданных, форм и ролей")
+        for mc in meta_changes[:30]:
+            if len(mc) > 260:
+                mc = mc[:257] + "... [обрезано; подробности через diff-raw]"
+            print(f"- {mc}")
+        if len(meta_changes) > 30:
+            print(f"- ... [показано 30 из {len(meta_changes)} записей]")
 
 
 def cmd_inspect(args: argparse.Namespace) -> None:
@@ -195,8 +198,8 @@ def cmd_read_proc(args: argparse.Namespace) -> None:
                 proc_start = idx - 1 if (idx > 1 and lines[idx - 2].strip().startswith("&")) else idx
         elif PROC_END_RE.match(line) and in_proc:
             slice_lines = lines[proc_start - 1 : idx]
-            if len(slice_lines) > 180:
-                slice_lines = slice_lines[:180] + [f"... [обрезано, всего строк в процедуре: {idx - proc_start + 1}]"]
+            if len(slice_lines) > 250:
+                slice_lines = slice_lines[:250] + [f"... [обрезано, всего строк в процедуре: {idx - proc_start + 1}]"]
             formatted = "\n".join(f"  {i}: {ln}" for i, ln in enumerate(slice_lines, start=proc_start))
             print(f"# Процедура `{args.proc}` в `{rel_path}` (строки {proc_start}–{idx})\n```bsl\n{formatted}\n```")
             return
