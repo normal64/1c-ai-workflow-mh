@@ -3,3 +3,5 @@ input/
 tasks/
 TEST_PLAN.md
 __pycache__/
+qa_work/*
+!qa_work/.gitkeep
