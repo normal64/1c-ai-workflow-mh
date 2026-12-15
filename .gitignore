@@ -1,4 +1,5 @@
-config-dump/
+config-dump/*
+!config-dump/.gitkeep
 input/
 tasks/
 TEST_PLAN.md
