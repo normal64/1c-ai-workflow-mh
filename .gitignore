@@ -4,3 +4,6 @@ TEST_PLAN.md
 __pycache__/
 qa_work/*
 !qa_work/.gitkeep
+
+TEST_PLAN*.md
+input/*
