@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import io
 import re
 import sys
 import unicodedata
@@ -185,7 +187,8 @@ def _print_new_module_toc(p: dict, bindings: dict) -> None:
 
 
 def _print_diff_and_callers(
-    rel_path: str, include_callers: bool = False, meta: dict | None = None, max_lines: int = DEFAULT_MAX_CODE_LINES
+    rel_path: str, include_callers: bool = False, meta: dict | None = None,
+    max_lines: int = DEFAULT_MAX_CODE_LINES, preview_limit: int = 250,
 ) -> None:
     full_path = _require_module(rel_path)
 
@@ -201,7 +204,7 @@ def _print_diff_and_callers(
         print(f"\nINFO: В файле `{rel_path}` нет зафиксированных изменений в diff.")
         return
 
-    procs = extract_affected_procedures(full_path, changed_lines or [])
+    procs = extract_affected_procedures(full_path, changed_lines or [], preview_limit=preview_limit)
     bindings = meta.get("proc_ui_bindings", {})
 
     if include_callers:
@@ -484,6 +487,26 @@ def _split_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
+STANDARD_NAMES = {
+    "призаписи", "передзаписью", "послезаписи", "обработкапроведения", "обработкапроверкизаполнения",
+    "обработказаполнения", "передудалением", "прикопировании", "присозданиинасервере", "приоткрытии",
+    "призакрытии", "передзакрытием", "приизменении", "передзаписьюнасервере", "послезаписинасервере",
+    "приполученииданныхнасервере", "обработкаудаленияпроведения", "обработкаоповещения", "обработкавыбора",
+    "приустановкевременногономера", "приустановкеновогономера",
+}
+
+
+def _metadata_names() -> set[str]:
+    """Имена объектов метаданных (папки и xml верхнего уровня дампа): справочники, регистры, роли и т.д."""
+    names: set[str] = set()
+    if CONFIG_DIR.exists():
+        for folder in CONFIG_DIR.iterdir():
+            if folder.is_dir():
+                for entry in folder.iterdir():
+                    names.add(entry.stem.lower())
+    return names
+
+
 def _plan_corpus() -> tuple[str, set[str]]:
     """Текст, в котором обязаны находиться идентификаторы из плана: diff, ТЗ, изменённые модули."""
     chunks = []
@@ -553,8 +576,9 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
 
     # --- структура и маркеры
     for pat, title in [
-        (r"^#\s*1\.", "раздел 1"), (r"^##\s*1\.1", "1.1"), (r"^##\s*1\.2", "1.2"), (r"^##\s*1\.3", "1.3"),
-        (r"^#\s*2\.", "раздел 2"), (r"^#\s*3\.", "раздел 3"), (r"^#\s*4\.", "раздел 4"), (r"^#\s*5\.", "раздел 5"),
+        (r"^#{1,6}\s*1\.(?!\d)", "раздел 1"), (r"^#{1,6}\s*1\.1\b", "1.1"), (r"^#{1,6}\s*1\.2\b", "1.2"), (r"^#{1,6}\s*1\.3\b", "1.3"),
+        (r"^#{1,6}\s*2\.(?!\d)", "раздел 2"), (r"^#{1,6}\s*3\.(?!\d)", "раздел 3"),
+        (r"^#{1,6}\s*4\.(?!\d)", "раздел 4"), (r"^#{1,6}\s*5\.(?!\d)", "раздел 5"),
     ]:
         if not re.search(pat, text, re.MULTILINE):
             errors.append(f"нет обязательного заголовка: {title}")
@@ -590,14 +614,19 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
                 errors.append(f"стр. {n}: символ `{ch}` чужой письменности")
                 break
 
+    # --- таблица дефектов должна различать подтверждённое и гипотезы
+    for (s, e) in proper:
+        if re.match(r"^\|\s*ID\s*\|", lines[s]) and "Суть проблемы" in lines[s] and "Статус" not in lines[s]:
+            warns.append(f"стр. {s + 1}: в таблице дефектов нет колонки «Статус» (подтверждено кодом / гипотеза для проверки на стенде)")
+
     # --- идентификаторы и ссылки на дефекты
     corpus, changed_procs = _plan_corpus()
-    defined = set(re.findall(r"^\|\s*(Д\d+)\s*\|", text, re.MULTILINE))
-    referenced = set(re.findall(r"\bД(\d+)\b", text))
+    defined = {d.replace("-", "") for d in re.findall(r"^\|\s*(Д-?\d+)\s*\|", text, re.MULTILINE)}
+    referenced = set(re.findall(r"\bД-?(\d+)\b", text))
     for num in sorted({f"Д{x}" for x in referenced} - defined, key=lambda x: int(x[1:])):
         warns.append(f"ссылка на дефект {num}, которого нет в таблице 1.2")
     for d in sorted(defined, key=lambda x: int(x[1:])):
-        if len(re.findall(rf"\b{d}\b", text)) < 2:
+        if len(re.findall(rf"\bД-?{d[1:]}\b", text)) < 2:
             warns.append(f"дефект {d} описан в 1.2, но нигде не используется в тест-кейсах")
 
     idents = set()
@@ -605,7 +634,8 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
         for part in re.split(r"[./\\ ,()«»]", tok):
             if re.fullmatch(r"[А-Яа-яЁё][\w]{5,}", part) and re.search(r"[а-яё][А-ЯЁ]", part):
                 idents.add(part)
-    unresolved = sorted(x for x in idents if x.lower() not in corpus)
+    known = STANDARD_NAMES | _metadata_names()
+    unresolved = sorted(x for x in idents if x.lower() not in corpus and x.lower() not in known)
     if unresolved and args.deep:
         still = set(unresolved)
         for f in _get_all_bsl_files(CONFIG_DIR):
@@ -643,7 +673,7 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
             if len(nums) >= 2 and nums != list(range(1, max(nums) + 1)):
                 warns.append(f"стр. {k + 1}: нумерация (…) в ячейке с пропусками: {nums}")
     for k, ln in enumerate(lines, start=1):
-        if ln.startswith("| Д"):
+        if re.match(r"^\|\s*Д-?\d+\s*\|", ln):
             nums = sorted(int(x) for x in re.findall(r"\((\d+)\)", ln))
             if len(nums) >= 2 and nums != list(range(1, max(nums) + 1)):
                 warns.append(f"стр. {k}: нумерация пунктов дефекта с пропусками: {nums} (удалён пункт без перенумерации?)")
@@ -659,6 +689,132 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
         print("\nЗамечаний нет.")
     if errors:
         raise SystemExit(1)
+
+
+# --------------------------------------------------------------------------- resolve
+
+# Встроенные методы формы (ФормаКлиентскогоПриложения): в модуле формы вызываются без префикса.
+# Список неполный: отсутствие имени в нём не доказывает, что метод не встроенный.
+FORM_BUILTINS = {
+    "проверитьзаполнение", "записать", "прочитать", "закрыть", "открыть", "обновитьотображениеданных",
+    "значениевданныеформы", "данныеформывзначение", "значениевреквизитформы", "реквизитформывзначение",
+    "копироватьданныеформы", "заблокироватьданныеформыдляредактирования",
+    "разблокироватьданныеформыдляредактирования",
+}
+
+
+def _def_regex(name: str) -> re.Pattern:
+    return re.compile(rf"^\s*(?:&[^\n]+\s+)*(?:Асинх\s+)?(?:Процедура|Функция)\s+{re.escape(name)}\s*\(",
+                      re.IGNORECASE | re.MULTILINE)
+
+
+def cmd_resolve(args: argparse.Namespace) -> None:
+    rel_path = _normalize_bsl_rel(args.path)
+    full_path = _require_module(rel_path)
+    name, low = args.name, args.name.lower()
+    print(f"# Разрешение имени `{name}` из модуля `{rel_path}`")
+    found = False
+
+    toc = [t for t in list_procedures(_read_clean_lines(full_path)) if t["name"].lower() == low]
+    for t in toc:
+        found = True
+        print(f"- Определена в этом модуле: строки {t['start']}–{t['end']} ({'экспорт' if t['is_export'] else 'локальная'})")
+
+    if rel_path.replace("\\", "/").endswith("/Ext/Form/Module.bsl") and low in FORM_BUILTINS:
+        found = True
+        print("- Встроенный метод формы (платформа). Определения в конфигурации нет и быть не должно; "
+              "вызов без префикса в модуле формы допустим. **Это не дефект.**")
+
+    common = CONFIG_DIR / "CommonModules"
+    if common.exists():
+        for xml_file in sorted(common.glob("*.xml")):
+            try:
+                if "<Global>true</Global>" not in read_text_auto(xml_file, cache=False):
+                    continue
+            except OSError:
+                continue
+            mod_bsl = common / xml_file.stem / "Ext" / "Module.bsl"
+            if mod_bsl.exists() and any(t["name"].lower() == low for t in list_procedures(_read_clean_lines(mod_bsl))):
+                found = True
+                print(f"- Определена в глобальном общем модуле `{xml_file.stem}` — вызов без префикса допустим")
+
+    defs = []
+    rx = _def_regex(name)
+    for bsl in _get_all_bsl_files(CONFIG_DIR):
+        if bsl == full_path:
+            continue
+        content = read_text_auto(bsl, cache=False)
+        if low in content.lower() and rx.search(content):
+            defs.append(bsl.relative_to(CONFIG_DIR).as_posix())
+            if len(defs) >= 10:
+                break
+    if defs:
+        print("- Определения в других модулях (вызов только с указанием модуля, если он не глобальный): "
+              + ", ".join(f"`{d}`" for d in defs))
+    if not found and not defs:
+        print("- В конфигурации определения нет. Это либо встроенная функция/метод платформы (сверьтесь с Синтакс-помощником "
+              "для контекста этого модуля), либо дефект. **Не заявляйте дефект «не определена» без этой проверки.**")
+
+
+# --------------------------------------------------------------------------- bundle
+
+_CALL_RE = re.compile(r"\b([^\W\d]\w*)\.([^\W\d]\w*)\s*\(")
+
+
+def _capture(fn, *a, **kw) -> str:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn(*a, **kw)
+    return buf.getvalue()
+
+
+def cmd_bundle(args: argparse.Namespace) -> None:
+    """Единый Markdown-контекст для загрузки в чат: сводка, метаданные, полный код изменённых модулей, зависимости."""
+    diff_file = _get_diff_file()
+    diff_data, _, deleted = parse_diff(diff_file, CONFIG_DIR)
+    modules = list(diff_data) + [p for p in deleted if p not in diff_data]
+    print("# Контекст доработки (собран автоматически)\n")
+    print("Приложите отдельно `input/tz.md`. Ниже: сводка изменений, затем по каждому модулю — метаданные, вызывающие, "
+          "блок «Было», полный код «Стало», затем тела вызываемых процедур общих модулей.\n")
+    print(_capture(cmd_summary, argparse.Namespace()))
+
+    code_chunks: list[str] = []
+    for rel in modules:
+        print(f"\n\n---\n# МОДУЛЬ `{rel}`\n")
+        meta = parse_object_metadata(rel, CONFIG_DIR)
+        print(_capture(_print_meta, rel, meta, None, True))
+        text = _capture(_print_diff_and_callers, rel, True, meta, args.max_lines, args.max_lines)
+        code_chunks.append(text)
+        print(text)
+
+    common = CONFIG_DIR / "CommonModules"
+    if common.exists():
+        names = {p.name.lower(): p.name for p in common.iterdir() if p.is_dir()}
+        changed_mods = {rel.split("/")[1].lower() for rel in modules if rel.startswith("CommonModules/")}
+        pairs: list[tuple[str, str]] = []
+        for chunk in code_chunks:
+            for m in _CALL_RE.finditer(chunk):
+                mod, proc = m.group(1), m.group(2)
+                key = names.get(mod.lower())
+                if key and key.lower() not in changed_mods and (key, proc) not in pairs:
+                    pairs.append((key, proc))
+        printed = 0
+        for mod, proc in pairs:
+            bsl = common / mod / "Ext" / "Module.bsl"
+            if not bsl.exists():
+                continue
+            lines = _read_clean_lines(bsl)
+            for t in list_procedures(lines):
+                if t["name"].lower() == proc.lower() and t["end"]:
+                    if printed == 0:
+                        print("\n\n---\n# ЗАВИСИМОСТИ: вызываемые процедуры общих модулей\n")
+                    body = lines[t["start"] - 1 : min(t["end"], t["start"] + 79)]
+                    print(f"## `{mod}.{proc}` (`CommonModules/{mod}/Ext/Module.bsl`, строки {t['start']}–{t['end']})")
+                    print("```bsl\n" + "\n".join(f"  {i}: {ln}" for i, ln in enumerate(body, start=t["start"])) + "\n```\n")
+                    printed += 1
+                    break
+            if printed >= 40:
+                break
 
 
 # --------------------------------------------------------------------------- CLI
@@ -709,6 +865,15 @@ def main() -> None:
     p_raw.add_argument("--context", type=int, default=35, help="Сколько строк показывать после совпадения")
     p_raw.add_argument("--skip", type=int, default=0, help="Пропустить первые N совпадений (пагинация)")
     p_raw.set_defaults(func=cmd_diff_raw)
+
+    p_res = sub.add_parser("resolve", help="Где определено имя процедуры: модуль, глобальный общий модуль, встроенный метод формы или нигде")
+    p_res.add_argument("path", help="Относительный путь к .bsl, из которого имя вызывается")
+    p_res.add_argument("name", help="Имя процедуры или функции")
+    p_res.set_defaults(func=cmd_resolve)
+
+    p_bun = sub.add_parser("bundle", help="Единый Markdown-контекст доработки для загрузки в чат (вывод можно перенаправить в файл вручную)")
+    p_bun.add_argument("--max-lines", type=int, default=4000, help="Лимит строк кода на модуль")
+    p_bun.set_defaults(func=cmd_bundle)
 
     p_lint = sub.add_parser("lint-plan", help="Детерминированная проверка TEST_PLAN.md: таблицы, маркеры, повреждённый текст, идентификаторы")
     p_lint.add_argument("path", nargs="?", help="Путь к плану (по умолчанию TEST_PLAN.md)")

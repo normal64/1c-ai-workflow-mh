@@ -120,10 +120,14 @@ def project(tmp_path, monkeypatch):
     _write(cfg / "Documents/Док.xml", '<MetaDataObject xmlns:v8="x"><Document><Properties><Name>Док</Name><Synonym><v8:item><v8:content>Док</v8:content></v8:item></Synonym></Properties></Document></MetaDataObject>')
     _write(cfg / "Documents/Док/Forms/Ф/Ext/Form.xml", FORM_XML)
 
+    _write(cfg / "CommonModules/Утилиты/Ext/Module.bsl", "Функция Округлить(Знач Х) Экспорт\n    Возврат Окр(Х, 2);\nКонецФункции\n")
+    _write(cfg / "CommonModules/Глоб.xml", "<MetaDataObject><CommonModule><Properties><Name>Глоб</Name><Global>true</Global></Properties></CommonModule></MetaDataObject>")
+    _write(cfg / "CommonModules/Глоб/Ext/Module.bsl", "Процедура ГлобальнаяПроцедура() Экспорт\nКонецПроцедуры\n")
+
     # модуль формы 800 строк: Перем на стр.2, инициализация на стр.780, процедуры по середине, ПриИзмененииФлага на 5–8
     body = {
         2: ["Перем ФлагБрак;"],
-        5: ["&НаКлиенте", "Процедура ПриИзмененииФлага(Элемент)", "    ФлагБрак = Истина;", "КонецПроцедуры"],
+        5: ["&НаКлиенте", "Процедура ПриИзмененииФлага(Элемент)", "    ФлагБрак = Утилиты.Округлить(1);", "КонецПроцедуры"],
         10: ["&НаСервере", "Процедура РасчётЦены()", "КонецПроцедуры"],
         12: ["Процедура Служебная()", "    РасчетМаржи(Неопределено);", "КонецПроцедуры"],
         20: ["Асинх Процедура Фоновая() Экспорт", "КонецПроцедуры"],
@@ -340,3 +344,57 @@ def test_lint_plan_numbering_gap(project, capsys):
     (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
     out, _ = _run(capsys, "lint-plan")
     assert "с пропусками" in out
+
+
+# ------------------------------------------------------------------ lint-plan: уровни заголовков и известные имена
+
+def test_lint_plan_accepts_any_heading_level(project, capsys):
+    plan = GOOD_PLAN.replace("# 1. Сводка", "## 1. Сводка").replace("## 1.1 Резюме", "### 1.1 Резюме") \
+                    .replace("## 1.2 Дефекты", "### 1.2 Дефекты").replace("## 1.3 Трассировка", "### 1.3 Трассировка")
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert "нет обязательного заголовка" not in out, out
+
+
+def test_lint_plan_does_not_flag_standard_and_metadata_names(project, capsys):
+    plan = GOOD_PLAN + "\nСм. `ОбработкаПроведения`, `ПриЗаписи` и справочник `Док`.\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "ОбработкаПроведения" not in out and "ПриЗаписи" not in out
+
+
+def test_lint_plan_flags_invented_identifier_and_missing_status(project, capsys):
+    plan = GOOD_PLAN.replace("| ID | Суть |\n| --- | --- |", "| ID | Модуль | Суть проблемы | Где в ТЗ |\n| --- | --- | --- | --- |") \
+                    .replace("| Д1 | Проблема в `ВыгрузитьДвижения` |", "| Д1 | м | Проблема в `ВыгрузитьДвиженияДляЧикаго`, ДатаОконцания | ТЗ |") \
+                    .replace("| Д2 | Другая проблема |", "| Д2 | м | другая | ТЗ |")
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "нет колонки «Статус»" in out
+    assert "ВыгрузитьДвиженияДляЧикаго" in out, "имя, которого нет ни в diff, ни в модулях, должно попасть в предупреждения"
+
+
+# ------------------------------------------------------------------ resolve
+
+def test_resolve_form_builtin_is_not_a_defect(project, capsys):
+    out, _ = _run(capsys, "resolve", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", "ПроверитьЗаполнение")
+    assert "Встроенный метод формы" in out and "не дефект" in out
+
+
+def test_resolve_local_global_and_missing(project, capsys):
+    rel = "Documents/Док/Forms/Ф/Ext/Form/Module.bsl"
+    out, _ = _run(capsys, "resolve", rel, "РасчётЦены")
+    assert "Определена в этом модуле" in out
+    out, _ = _run(capsys, "resolve", rel, "ГлобальнаяПроцедура")
+    assert "глобальном общем модуле `Глоб`" in out
+    out, _ = _run(capsys, "resolve", rel, "НесуществующаяПроцедура")
+    assert "определения нет" in out and "Не заявляйте дефект" in out
+
+
+# ------------------------------------------------------------------ bundle
+
+def test_bundle_has_full_code_and_dependencies(project, capsys):
+    out, code = _run(capsys, "bundle")
+    assert code == 0
+    assert "# МОДУЛЬ `Documents/Док/Forms/Ф/Ext/Form/Module.bsl`" in out
+    assert "ЗАВИСИМОСТИ" in out and "`Утилиты.Округлить`" in out and "Возврат Окр(Х, 2);" in out
+    assert "Удалённые процедуры: `РасчетМаржи`" in out

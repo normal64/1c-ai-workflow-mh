@@ -624,17 +624,17 @@ def parse_diff(
     return cleaned_changes, dedup_meta, deleted_snippets
 
 
-def extract_affected_procedures(bsl_path: Path, changed_lines: list[int]) -> list[dict]:
+def extract_affected_procedures(bsl_path: Path, changed_lines: list[int], preview_limit: int = 250) -> list[dict]:
     if not bsl_path.exists():
         return []
 
     lines = _read_clean_lines(bsl_path)
 
     if changed_lines == [-1]:
-        preview_lines = lines[:250]
+        preview_lines = lines[:preview_limit]
         code_slice = "\n".join(f"> {i}: {line}" for i, line in enumerate(preview_lines, start=1))
-        if len(lines) > 250:
-            code_slice += f"\n... (ещё {len(lines) - 250} строк нового модуля; нужную процедуру читайте через read-proc)"
+        if len(lines) > preview_limit:
+            code_slice += f"\n... (ещё {len(lines) - preview_limit} строк нового модуля; нужную процедуру читайте через read-proc)"
         toc = list_procedures(lines)
         return [{
             "name": f"НовыйМодуль (всего {len(lines)} строк)", "start": 1, "end": len(preview_lines),

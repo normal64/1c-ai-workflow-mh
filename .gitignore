@@ -7,3 +7,5 @@ qa_work/*
 
 TEST_PLAN*.md
 input/*
+
+context.md
