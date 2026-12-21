@@ -756,6 +756,16 @@ def list_procedures(lines: list[str]) -> list[dict]:
     return toc
 
 
+MANAGER_COLLECTIONS = {
+    "DataProcessors": "Обработки", "Catalogs": "Справочники", "Documents": "Документы", "Reports": "Отчеты",
+    "InformationRegisters": "РегистрыСведений", "AccumulationRegisters": "РегистрыНакопления",
+    "AccountingRegisters": "РегистрыБухгалтерии", "CalculationRegisters": "РегистрыРасчета",
+    "ChartsOfCharacteristicTypes": "ПланыВидовХарактеристик", "ChartsOfAccounts": "ПланыСчетов",
+    "ChartsOfCalculationTypes": "ПланыВидовРасчета", "ExchangePlans": "ПланыОбмена",
+    "BusinessProcesses": "БизнесПроцессы", "Tasks": "Задачи", "Enums": "Перечисления",
+}
+
+
 def find_reverse_dependencies(
     procs: list, exclude_file: Path, config_dir: Path, limit: int = 25, include_self: bool = False
 ) -> tuple[list[str], str]:
@@ -771,7 +781,12 @@ def find_reverse_dependencies(
         return [], "skipped_no_export"
 
     parts = exclude_file.relative_to(config_dir).parts
-    prefix = f"{parts[1]}\\." if len(parts) >= 2 and parts[0] == "CommonModules" else ""
+    prefix = ""
+    if len(parts) >= 2 and parts[0] == "CommonModules":
+        prefix = f"{re.escape(parts[1])}\\."
+    elif len(parts) >= 4 and parts[-1] == "ManagerModule.bsl" and parts[0] in MANAGER_COLLECTIONS:
+        # Экспортные процедуры модуля менеджера вызываются как Обработки.<Имя>.<Процедура>(...)
+        prefix = f"{MANAGER_COLLECTIONS[parts[0]]}\\.{re.escape(parts[1])}\\."
 
     pattern = re.compile(
         r"\b" + prefix + r"(" + "|".join(re.escape(n) for n in valid_names) + r")\s*\(",
@@ -1109,3 +1124,119 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
             meta["validation_checks"].append(f"[{cur_proc}, стр. {idx}]: `{snippet}`")
 
     return meta
+
+
+# --------------------------------------------------------------------------- привязка аргументов вызова к сигнатуре
+
+def _strip_line_comment(line: str) -> str:
+    """Отбрасывает «// …» вне строковых литералов."""
+    in_str = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '"':
+            in_str = not in_str
+        elif not in_str and ch == "/" and line[i : i + 2] == "//":
+            return line[:i]
+        i += 1
+    return line
+
+
+def split_args(text: str) -> list[str]:
+    """Делит список аргументов по запятым верхнего уровня (учитывает строки «…» и скобки)."""
+    args, cur, depth, in_str = [], [], 0, False
+    for ch in text:
+        if ch == '"':
+            in_str = not in_str
+        if not in_str:
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                args.append("".join(cur))
+                cur = []
+                continue
+        cur.append(ch)
+    args.append("".join(cur))
+    return args
+
+
+def _balanced_inside_parens(lines: list[str], line_idx: int, start_col: int, max_lines: int = 14) -> str | None:
+    """Текст между скобками, открывающаяся скобка стоит в lines[line_idx][start_col]."""
+    depth, in_str, buf = 0, False, []
+    for li in range(line_idx, min(len(lines), line_idx + max_lines)):
+        line = _strip_line_comment(lines[li])
+        for ci in range(start_col if li == line_idx else 0, len(line)):
+            ch = line[ci]
+            if ch == '"':
+                in_str = not in_str
+            if not in_str:
+                if ch == "(":
+                    depth += 1
+                    if depth == 1:
+                        continue
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return "".join(buf)
+            if depth >= 1:
+                buf.append(ch)
+        buf.append(" ")
+    return None
+
+
+def parse_signature(lines: list[str], proc_name: str) -> list[dict] | None:
+    """Параметры процедуры/функции: имя, по значению, значение по умолчанию (None — не задано)."""
+    rx = re.compile(rf"^\s*(?:&[^\n]+\s+)*(?:Асинх\s+)?(?:Процедура|Функция)\s+{re.escape(proc_name)}\s*\(", re.IGNORECASE)
+    for idx, line in enumerate(lines):
+        m = rx.match(line)
+        if m:
+            inner = _balanced_inside_parens(lines, idx, m.end() - 1)
+            if inner is None:
+                return None
+            params = []
+            for raw in split_args(inner):
+                raw = " ".join(raw.split())
+                if not raw:
+                    continue
+                pm = re.match(r"^(Знач\s+)?([\w]+)\s*(?:=\s*(.+))?$", raw, re.IGNORECASE)
+                if pm:
+                    params.append({"name": pm.group(2), "by_val": bool(pm.group(1)),
+                                   "default": pm.group(3).strip() if pm.group(3) else None})
+            return params
+    return None
+
+
+def call_args_at(lines: list[str], line_no: int, proc_name: str) -> list[str] | None:
+    """Аргументы вызова `proc_name(...)` в строке line_no (вызов может переноситься на следующие строки)."""
+    idx = line_no - 1
+    if not (0 <= idx < len(lines)):
+        return None
+    line = _strip_line_comment(lines[idx])
+    m = re.search(rf"(?<![\w])(?:[\w]+\.)?{re.escape(proc_name)}\s*\(", line, re.IGNORECASE)
+    if not m:
+        return None
+    inner = _balanced_inside_parens(lines, idx, m.end() - 1)
+    if inner is None:
+        return None
+    return [a.strip() for a in split_args(inner)] if inner.strip() else []
+
+
+def bind_call(params: list[dict], args: list[str]) -> tuple[list[str], list[str]]:
+    """Сопоставляет аргументы параметрам: пропущенный аргумент получает значение по умолчанию из сигнатуры,
+    а если его нет — Неопределено. Возвращает (строки привязки, предупреждения)."""
+    out, warns = [], []
+    for i, p in enumerate(params):
+        given = args[i] if i < len(args) else ""
+        if given:
+            out.append(f"{p['name']} = {given}")
+        elif p["default"] is not None:
+            how = "пропущен" if i < len(args) else "не передан"
+            out.append(f"{p['name']} = {p['default']} ({how} → значение по умолчанию)")
+        else:
+            how = "пропущен" if i < len(args) else "не передан"
+            out.append(f"{p['name']} = Неопределено ({how}, значения по умолчанию нет)")
+    if len(args) > len(params):
+        warns.append(f"аргументов {len(args)}, а параметров {len(params)}")
+    return out, warns

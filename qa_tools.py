@@ -14,6 +14,8 @@ from parser_1c import (
     PROC_START_RE,
     _get_all_bsl_files,
     _read_clean_lines,
+    bind_call,
+    call_args_at,
     deleted_procedure_names,
     extract_affected_procedures,
     find_local_callers,
@@ -22,6 +24,7 @@ from parser_1c import (
     list_procedures,
     parse_diff,
     parse_object_metadata,
+    parse_signature,
     read_text_auto,
     split_lines,
 )
@@ -106,6 +109,37 @@ def _fmt_binding(bindings: dict, name: str) -> str:
     return f" ← {'; '.join(sources)}" if sources else ""
 
 
+# --------------------------------------------------------------------------- привязка аргументов вызовов
+
+_REF_RE = re.compile(r"^`([^`]+?):(\d+)`")
+
+
+def _binding_lines(proc_name: str, sig_module: Path, refs: list[str], local_module: Path | None = None, limit: int = 8) -> list[str]:
+    """Для каждого вызова показывает, какое значение получил каждый параметр (с учётом пропусков и значений по умолчанию)."""
+    sig_lines = _read_clean_lines(sig_module)
+    params = parse_signature(sig_lines, proc_name)
+    if params is None:
+        return []
+    out = [f"Сигнатура `{proc_name}({', '.join(('Знач ' if p['by_val'] else '') + p['name'] + (' = ' + p['default'] if p['default'] is not None else '') for p in params)})`. "
+           "Пропущенный аргумент получает значение по умолчанию из сигнатуры (если его нет — Неопределено):"]
+    shown = 0
+    for r in refs:
+        m = _REF_RE.match(r)
+        if not m or shown >= limit:
+            continue
+        loc, ln = m.group(1), int(m.group(2))
+        path = (CONFIG_DIR / loc) if "/" in loc else local_module
+        if path is None or not path.exists():
+            continue
+        args = call_args_at(_read_clean_lines(path), ln, proc_name)
+        if args is None:
+            continue
+        bound, warns = bind_call(params, args)
+        out.append(f"- `{loc}:{ln}` → " + "; ".join(bound) + (f" [ВНИМАНИЕ: {'; '.join(warns)}]" if warns else ""))
+        shown += 1
+    return out if shown else []
+
+
 # --------------------------------------------------------------------------- inspect / diff-code
 
 def _print_callers_section(rel_path: str, full_path: Path, procs: list, old_blocks: list, bindings: dict) -> None:
@@ -122,6 +156,18 @@ def _print_callers_section(rel_path: str, full_path: Path, procs: list, old_bloc
         handlers = find_metadata_handlers(rel_path, exp_names, CONFIG_DIR)
         for h in handlers:
             print(f"- {h}")
+        if exp_names:
+            nrefs, nstatus = find_reverse_dependencies(
+                [{"name": n, "is_export": True} for n in exp_names], full_path, CONFIG_DIR, limit=40
+            )
+            if nrefs:
+                print(f"- Вызовы экспортных процедур нового модуля из других модулей ({len(nrefs)}{'+' if nstatus == 'truncated' else ''}):")
+                print("\n".join(f"  - {r}" for r in nrefs))
+                for n in exp_names:
+                    nb = _binding_lines(n, full_path, [r for r in nrefs if f"{n}(" in r])
+                    if nb:
+                        print(f"- Привязка аргументов вызовов `{n}`:")
+                        print("\n".join(f"  {b}" for b in nb))
     if exports:
         names = [p["name"] for p in exports]
         refs, status = find_reverse_dependencies(exports, full_path, CONFIG_DIR, limit=25)
@@ -137,6 +183,11 @@ def _print_callers_section(rel_path: str, full_path: Path, procs: list, old_bloc
             print("- В других модулях и в регламентных заданиях/подписках вызовов не найдено (проверьте динамические вызовы `Выполнить`/`ВызватьСервер`)")
         elif not refs:
             print("- Вызовов из кода других модулей не найдено (процедуры вызываются только из метаданных выше)")
+    for p in exports:
+        blines = _binding_lines(p["name"], full_path, [r for r in refs if f"{p['name']}(" in r]) if exports else []
+        if blines:
+            print(f"- Привязка аргументов вызовов `{p['name']}`:")
+            print("\n".join(f"  {b}" for b in blines))
     if privates:
         names = [p["name"] for p in privates]
         refs, status = find_local_callers(full_path, names)
@@ -367,6 +418,10 @@ def cmd_callers(args: argparse.Namespace) -> None:
     if local:
         print("\nЛокальные вызовы внутри этого модуля:")
         print("\n".join(f"- {r}" for r in local))
+    blines = _binding_lines(args.proc, full_path, refs + local, local_module=full_path)
+    if blines:
+        print("\n## Привязка аргументов вызовов")
+        print("\n".join(blines))
     if not (handlers or refs or local):
         print("- Вызовов не найдено ни в коде, ни в регламентных заданиях/подписках")
 
@@ -582,16 +637,24 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
     ]:
         if not re.search(pat, text, re.MULTILINE):
             errors.append(f"нет обязательного заголовка: {title}")
-    if re.search(r"<!--\s*SECTION_\d", text):
-        errors.append("остались маркеры-заглушки `<!-- SECTION_N -->` — раздел не заполнен")
-    if "<!-- AUDIT_SECTION -->" in text and "## Саморевизия" in text:
+    if not re.search(r"^#{1,6}\s*1\.4\b", text, re.MULTILINE):
+        warns.append("нет подраздела 1.4 «Матрица трассировки требований ТЗ» — без неё не видны требования без реализации в коде")
+    # Маркеры считаются только когда стоят отдельной строкой: упоминание в тексте или в `код-спанах` ошибкой не является.
+    def _marker_lines(pattern: str) -> list[int]:
+        return [n for n, ln in enumerate(lines, start=1) if re.match(rf"^\s*<!--\s*{pattern}\s*-->\s*$", ln)]
+
+    if _marker_lines(r"SECTION_\d+"):
+        errors.append("остались маркеры-заглушки `<!-- SECTION_N -->` отдельной строкой — раздел не заполнен "
+                      f"(строки {', '.join(map(str, _marker_lines(r'SECTION_\\d+')))})")
+    heading_audit = [n for n, ln in enumerate(lines, start=1) if re.match(r"^#{1,6}\s*Саморевизия", ln)]
+    if _marker_lines("AUDIT_SECTION") and heading_audit:
         errors.append("раздел «Саморевизия» добавлен, но маркер `<!-- AUDIT_SECTION -->` не удалён")
-    if text.count("## Саморевизия") > 1:
+    if len(heading_audit) > 1:
         errors.append("раздел «Саморевизия QA-аудитора» продублирован")
-    end_count = text.count("<!-- END_OF_REPORT -->")
+    end_count = len(_marker_lines("END_OF_REPORT"))
     if end_count > 1:
         errors.append(f"маркер `<!-- END_OF_REPORT -->` встречается {end_count} раз")
-    if "## Саморевизия" in text and end_count == 0:
+    if heading_audit and end_count == 0:
         warns.append("есть «Саморевизия», но нет маркера `<!-- END_OF_REPORT -->`")
     if end_count == 1 and [ln for ln in lines if ln.strip()][-1].strip() != "<!-- END_OF_REPORT -->":
         warns.append("маркер `<!-- END_OF_REPORT -->` не последняя строка файла")
@@ -769,7 +832,25 @@ def _capture(fn, *a, **kw) -> str:
 
 
 def cmd_bundle(args: argparse.Namespace) -> None:
-    """Единый Markdown-контекст для загрузки в чат: сводка, метаданные, полный код изменённых модулей, зависимости."""
+    """Единый Markdown-контекст для загрузки в чат или в Cline. С --out пишет файл в UTF-8 (без проблем перенаправления
+    вывода в Windows PowerShell 5.1, где `>` создаёт UTF-16) и сообщает размер и оценку токенов."""
+    if not getattr(args, "out", None):
+        _bundle_body(args)
+        return
+    text = _capture(_bundle_body, args)
+    out = Path(args.out)
+    if not out.is_absolute():
+        out = BASE_DIR / out
+    out.write_text(text, encoding="utf-8", newline="\n")
+    tokens = len(text) // 2.5
+    print(f"Записано: {out.name} — {len(text):,} символов, ≈ {int(tokens / 1000)} тыс. токенов (грубая оценка для русского текста).".replace(",", " "))
+    if tokens > 120_000:
+        print("ВНИМАНИЕ: контекст велик для одного запроса. Уменьшите `--max-lines` (например, 1500) или соберите бандл по части модулей.")
+    if len(text) > 0 and text.count("# МОДУЛЬ ") == 0:
+        print("ВНИМАНИЕ: в бандл не попал ни один модуль — проверьте input/diff.txt и config-dump/.")
+
+
+def _bundle_body(args: argparse.Namespace) -> None:
     diff_file = _get_diff_file()
     diff_data, _, deleted = parse_diff(diff_file, CONFIG_DIR)
     modules = list(diff_data) + [p for p in deleted if p not in diff_data]
@@ -779,10 +860,18 @@ def cmd_bundle(args: argparse.Namespace) -> None:
     print(_capture(cmd_summary, argparse.Namespace()))
 
     code_chunks: list[str] = []
+    printed_meta: dict[tuple, str] = {}
     for rel in modules:
         print(f"\n\n---\n# МОДУЛЬ `{rel}`\n")
         meta = parse_object_metadata(rel, CONFIG_DIR)
-        print(_capture(_print_meta, rel, meta, None, True))
+        parts = Path(rel).parts
+        is_form = rel.replace("\\", "/").endswith("/Ext/Form/Module.bsl")
+        key = tuple(parts[:4]) if is_form and len(parts) >= 4 else tuple(parts[:2])
+        if key in printed_meta:
+            print(f"Метаданные и элементы формы этого объекта выведены выше (модуль `{printed_meta[key]}`).\n")
+        else:
+            printed_meta[key] = rel
+            print(_capture(_print_meta, rel, meta, None, True))
         text = _capture(_print_diff_and_callers, rel, True, meta, args.max_lines, args.max_lines)
         code_chunks.append(text)
         print(text)
@@ -808,12 +897,12 @@ def cmd_bundle(args: argparse.Namespace) -> None:
                 if t["name"].lower() == proc.lower() and t["end"]:
                     if printed == 0:
                         print("\n\n---\n# ЗАВИСИМОСТИ: вызываемые процедуры общих модулей\n")
-                    body = lines[t["start"] - 1 : min(t["end"], t["start"] + 79)]
+                    body = lines[t["start"] - 1 : min(t["end"], t["start"] + 49)]
                     print(f"## `{mod}.{proc}` (`CommonModules/{mod}/Ext/Module.bsl`, строки {t['start']}–{t['end']})")
                     print("```bsl\n" + "\n".join(f"  {i}: {ln}" for i, ln in enumerate(body, start=t["start"])) + "\n```\n")
                     printed += 1
                     break
-            if printed >= 40:
+            if printed >= 30:
                 break
 
 
@@ -871,8 +960,9 @@ def main() -> None:
     p_res.add_argument("name", help="Имя процедуры или функции")
     p_res.set_defaults(func=cmd_resolve)
 
-    p_bun = sub.add_parser("bundle", help="Единый Markdown-контекст доработки для загрузки в чат (вывод можно перенаправить в файл вручную)")
+    p_bun = sub.add_parser("bundle", help="Единый Markdown-контекст доработки: `bundle --out context.md`")
     p_bun.add_argument("--max-lines", type=int, default=4000, help="Лимит строк кода на модуль")
+    p_bun.add_argument("--out", help="Записать бандл в файл (UTF-8), например context.md")
     p_bun.set_defaults(func=cmd_bundle)
 
     p_lint = sub.add_parser("lint-plan", help="Детерминированная проверка TEST_PLAN.md: таблицы, маркеры, повреждённый текст, идентификаторы")

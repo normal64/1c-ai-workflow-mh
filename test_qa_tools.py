@@ -1,0 +1,480 @@
+"""Тесты QA-харнесса на реальном формате отчёта сравнения 1С (UTF-16, табы, маркеры без пробела).
+
+Запуск:  python -m pytest tests -q
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import parser_1c as P  # noqa: E402
+import qa_tools as Q  # noqa: E402
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _module(total: int, chunks: dict[int, list[str]]) -> str:
+    lines = [f"// заполнитель {i}" for i in range(1, total + 1)]
+    for start, body in chunks.items():
+        for k, ln in enumerate(body):
+            lines[start - 1 + k] = ln
+    return "\n".join(lines) + "\n"
+
+
+def _q(code: str) -> str:
+    """Строка кода в формате отчёта: в кавычках, отступ — символ «·»."""
+    return '"' + code.replace(" ", "·", 0) + '"'
+
+
+DIFF = "\r\n".join([
+    "",
+    "\t***- Объект изменен",
+    "\t-->- Объект присутствует только в первой конфигурации",
+    "\t<---- Объект присутствует только во второй конфигурации",
+    "",
+    "\t- ***Конфигурация.Тест",
+    "\t\t- ***Подсистема.Продажи",
+    "\t\t\t- ***Командный интерфейс",
+    "\t\t\t\t- ***Видимость команд",
+    "\t\t\t\t\t- <--Команда - Выгрузка данных",
+    "\t\t- ***Роль.Админ",
+    "\t\t\t- ***Объекты",
+    "\t\t\t\t- <--Объект - Настройки",
+    "\t\t- <--Роль.Р_Просмотр_А",
+    "\t\t- <--Роль.Р_Просмотр_Б",
+    "\t\t- <--Роль.Р_Просмотр_В",
+    "\t\t- ***ОбщийМодуль.РегЗадания",
+    "\t\t\t- Модуль - Различаются значения",
+    "\t\t\t\tОбъект присутствует только во второй конфигурации: 3 - 13",
+    '\t\t\t\t"#Область Выгрузка"',
+    '\t\t\t\t""',
+    '\t\t\t\t"Процедура ВыгрузитьДвижения(Настройки) Экспорт"',
+    '\t\t\t\t"·"',
+    '\t\t\t\t"·Период = Новый СтандартныйПериод;"',
+    '\t\t\t\t"·Выгрузить(Настройки, Период,, Ложь);"',
+    '\t\t\t\t"КонецПроцедуры"',
+    '\t\t\t\t""',
+    '\t\t\t\t"#КонецОбласти"',
+    '\t\t\t\t""',
+    '\t\t\t\t"// конец"',
+    '\t\t\t\t""',
+    "\t\t- <--Справочник.Настройки",
+    "\t\t\t- <--Справочник.Настройки.Реквизит.Сервер",
+    "\t\t\t- <--Справочник.Настройки.Реквизит.Порт",
+    "\t\t\t- <--Справочник.Настройки.ТабличнаяЧасть.Бренды",
+    "\t\t- ***Документ.Док",
+    "\t\t\t- <--Модуль объекта",
+    "\t\t\t- ***Документ.Док.Форма.Ф",
+    "\t\t\t\t- Модуль формы - Различаются значения (ещё текст)",
+    "\t\t\t\t\tИзменено: 2 - 2",
+    "\t\t\t\t\t< Перем Старый;",
+    '\t\t\t\t\t> "Перем ФлагБрак;"',
+    "\t\t\t\t\tИзменено: 7 - 7",
+    "\t\t\t\t\t< ФлагБрак = Ложь;",
+    '\t\t\t\t\t> "ФлагБрак = Истина;"',
+    "\t\t\t\t\tИзменено: 780 - 780",
+    "\t\t\t\t\t< ФлагБрак = Истина;",
+    '\t\t\t\t\t> "ФлагБрак = Ложь;"',
+    "\t\t\t\t\tОбъект присутствует только в первой конфигурации: 520 - 522",
+    '\t\t\t\t\t"Процедура РасчетМаржи(Строка)"',
+    '\t\t\t\t\t"·Строка.Маржа = 1;"',
+    '\t\t\t\t\t"КонецПроцедуры"',
+    "",
+]) + "\r\n"
+
+FORM_XML = """<Form xmlns:v8="http://v8.1c.ru/8.1/data/core"><Events><Event name="BeforeWrite">ПередЗаписью</Event></Events>
+<ChildItems>
+<CheckBoxField name="Флаг"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Исключить брак</v8:content></v8:item></Title><DataPath>ФлагБрак</DataPath><Events><Event name="OnChange">ПриИзмененииФлага</Event></Events></CheckBoxField>
+<InputField name="ПолеСклад"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Склад</v8:content></v8:item></Title><DataPath>Склад</DataPath></InputField>
+<Button name="Кн"><CommandName>Form.Command.Сформировать</CommandName></Button>
+</ChildItems>
+<Commands><Command name="Сформировать"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сформировать</v8:content></v8:item></Title><Action>СформироватьОстатки</Action></Command>
+<Command name="Скрытая"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Скрытая</v8:content></v8:item></Title><Action>СкрытоеДействие</Action></Command></Commands></Form>"""
+
+
+@pytest.fixture()
+def project(tmp_path, monkeypatch):
+    cfg = tmp_path / "config-dump"
+    inp = tmp_path / "input"
+    inp.mkdir()
+    (inp / "diff.txt").write_bytes(b"\xff\xfe" + DIFF.encode("utf-16-le"))
+
+    # общий модуль, 40 строк: строки 3..13 — новый код, прочее — заполнитель
+    reg = [
+        "#Область Выгрузка", "", "Процедура ВыгрузитьДвижения(Настройки) Экспорт", " ",
+        " Период = Новый СтандартныйПериод;", " Выгрузить(Настройки, Период,, Ложь);", "КонецПроцедуры", "",
+        "#КонецОбласти", "", "// конец",
+    ]
+    _write(cfg / "CommonModules/РегЗадания/Ext/Module.bsl", _module(40, {3: reg}))
+    _write(cfg / "ScheduledJobs/Движения.xml",
+           "<MetaDataObject><ScheduledJob><Properties><MethodName>CommonModule.РегЗадания.ВыгрузитьДвижения</MethodName></Properties></ScheduledJob></MetaDataObject>")
+
+    # новый объектный модуль документа (в существующем объекте)
+    _write(cfg / "Documents/Док/Ext/ObjectModule.bsl", "Процедура ПередЗаписью(Отказ)\n    Если Не ЗначениеЗаполнено(Склад) Тогда\n        Отказ = Истина;\n    КонецЕсли;\nКонецПроцедуры\n")
+    _write(cfg / "Documents/Док.xml", '<MetaDataObject xmlns:v8="x"><Document><Properties><Name>Док</Name><Synonym><v8:item><v8:content>Док</v8:content></v8:item></Synonym></Properties></Document></MetaDataObject>')
+    _write(cfg / "Documents/Док/Forms/Ф/Ext/Form.xml", FORM_XML)
+
+    _write(cfg / "CommonModules/Утилиты/Ext/Module.bsl", "Функция Округлить(Знач Х) Экспорт\n    Возврат Окр(Х, 2);\nКонецФункции\n")
+    _write(cfg / "CommonModules/Глоб.xml", "<MetaDataObject><CommonModule><Properties><Name>Глоб</Name><Global>true</Global></Properties></CommonModule></MetaDataObject>")
+    _write(cfg / "CommonModules/Глоб/Ext/Module.bsl", "Процедура ГлобальнаяПроцедура() Экспорт\nКонецПроцедуры\n")
+
+    # модуль формы 800 строк: Перем на стр.2, инициализация на стр.780, процедуры по середине, ПриИзмененииФлага на 5–8
+    body = {
+        2: ["Перем ФлагБрак;"],
+        5: ["&НаКлиенте", "Процедура ПриИзмененииФлага(Элемент)", "    ФлагБрак = Утилиты.Округлить(1);", "КонецПроцедуры"],
+        10: ["&НаСервере", "Процедура РасчётЦены()", "КонецПроцедуры"],
+        12: ["Процедура Служебная()", "    РасчетМаржи(Неопределено);", "КонецПроцедуры"],
+        20: ["Асинх Процедура Фоновая() Экспорт", "КонецПроцедуры"],
+        30: ["&НаСервере", "Процедура СформироватьОстатки()", "    Элементы.ПолеСклад.УстановитьДействие(\"ПриИзменении\", \"Подключаемый_СкладПриИзменении\");",
+             "    // Элементы.ПолеСтарое.УстановитьДействие(\"ПриИзменении\", \"Подключаемый_Старое\");", "КонецПроцедуры"],
+        40: ["Процедура ПОДКЛЮЧАЕМЫЙ_СкладПриИзменении(Элемент)", "КонецПроцедуры"],
+        780: ["ФлагБрак = Ложь;"],
+    }
+    _write(cfg / "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", _module(800, body))
+
+    monkeypatch.setattr(Q, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(Q, "CONFIG_DIR", cfg)
+    monkeypatch.setattr(Q, "DIFF_TXT", inp / "diff.txt")
+    monkeypatch.setattr(Q, "DIFF_GIT", inp / "config.diff")
+    monkeypatch.setattr(Q, "TZ_MD", inp / "tz.md")
+    monkeypatch.setattr(Q, "PLAN_MD", tmp_path / "TEST_PLAN.md")
+    P._LINES_CACHE.clear()
+    P._TEXT_CACHE.clear()
+    P._BSL_FILES_CACHE.clear()
+    return tmp_path
+
+
+def _run(capsys, *argv):
+    monkey_argv = ["qa_tools.py", *argv]
+    old = sys.argv
+    sys.argv = monkey_argv
+    try:
+        try:
+            Q.main()
+            code = 0
+        except SystemExit as e:
+            code = int(e.code or 0)
+    finally:
+        sys.argv = old
+    return capsys.readouterr().out, code
+
+
+# ------------------------------------------------------------------ парсер diff, реальный формат
+
+def test_parse_diff_modules_and_markers(project):
+    data, meta, deleted = P.parse_diff(project / "input" / "diff.txt", project / "config-dump")
+    assert data["Documents/Док/Ext/ObjectModule.bsl"] == [-1], "«- <--Модуль объекта» (без пробела) = новый модуль"
+    assert "CommonModules/РегЗадания/Ext/Module.bsl" in data
+    form = data["Documents/Док/Forms/Ф/Ext/Form/Module.bsl"]
+    assert {2, 7, 780}.issubset(form), "строка «Модуль формы - Различаются значения (ещё текст)» не должна теряться"
+    assert any("РасчетМаржи" in b for b in deleted["Documents/Док/Forms/Ф/Ext/Form/Module.bsl"])
+
+
+def test_new_object_children_are_collapsed_and_fallback_is_reported(project):
+    _, meta, _ = P.parse_diff(project / "input" / "diff.txt", project / "config-dump")
+    joined = "\n".join(meta)
+    assert "Справочник.Настройки.Реквизит.Сервер" not in joined, "реквизиты нового объекта не перечисляются по одному"
+    assert "Новый объект метаданных: `Справочник.Настройки`" in joined
+    assert "Команда - Выгрузка данных" in joined, "изменения командного интерфейса не должны теряться молча"
+    compact = Q._compact_meta(meta)
+    assert any(c.startswith("Новые объекты «Роль» (3)") for c in compact)
+
+
+def test_no_false_orphan_block_for_region_directives(project):
+    cfg = project / "config-dump"
+    data, _, _ = P.parse_diff(project / "input" / "diff.txt", cfg)
+    procs = P.extract_affected_procedures(cfg / "CommonModules/РегЗадания/Ext/Module.bsl",
+                                          data["CommonModules/РегЗадания/Ext/Module.bsl"])
+    assert [p["name"] for p in procs] == ["ВыгрузитьДвижения"], "#Область/#КонецОбласти/пустые строки — не «код вне процедур»"
+
+
+def test_orphan_blocks_are_clustered(project):
+    cfg = project / "config-dump"
+    data, _, _ = P.parse_diff(project / "input" / "diff.txt", cfg)
+    rel = "Documents/Док/Forms/Ф/Ext/Form/Module.bsl"
+    procs = P.extract_affected_procedures(cfg / rel, data[rel])
+    orphans = [p for p in procs if p["name"].startswith("МодульВнеПроцедур")]
+    assert len(orphans) == 2, "Перем на стр.2 и инициализация на стр.780 — две отдельные группы"
+    assert all(p["end"] - p["start"] < 80 for p in orphans), "блок не должен растягиваться на весь модуль"
+
+
+def test_names_with_yo_and_async(project):
+    lines = P.split_lines((project / "config-dump/Documents/Док/Forms/Ф/Ext/Form/Module.bsl").read_text(encoding="utf-8"))
+    toc = {t["name"]: t for t in P.list_procedures(lines)}
+    assert "РасчётЦены" in toc, "имена с «ё» должны распознаваться"
+    assert toc["Фоновая"]["is_export"] and "Фоновая" in toc
+
+
+# ------------------------------------------------------------------ метаданные и привязки
+
+def test_bindings_only_for_form_module_and_case_insensitive(project):
+    cfg = project / "config-dump"
+    form_meta = P.parse_object_metadata("Documents/Док/Forms/Ф/Ext/Form/Module.bsl", cfg)
+    b = form_meta["proc_ui_bindings"]
+    assert "исключить брак" in " ".join(b["приизмененииф лага".replace(" ", "")]).lower()
+    assert any("Склад" in x and "ПолеСклад" in x for x in b["подключаемый_складприизменении"]), "программная привязка должна называть элемент"
+    assert "подключаемый_старое" not in b, "закомментированный УстановитьДействие игнорируется"
+    assert any("не размещена" in x for x in b["скрытоедействие"]), "команда без кнопки тоже привязка"
+
+    obj_meta = P.parse_object_metadata("Documents/Док/Ext/ObjectModule.bsl", cfg)
+    assert obj_meta["proc_ui_bindings"] == {}, "ПередЗаписью объекта не должна получать привязку события формы"
+
+
+def test_validation_checks_are_merged_capped_and_scoped(project):
+    cfg = project / "config-dump"
+    body = ["Процедура ОбработкаПроверкиЗаполнения(Отказ, ПроверяемыеРеквизиты)"]
+    for i in range(40):
+        body += [f"    Если Не ЗначениеЗаполнено(Поле{i}) Тогда",
+                 f'        ОбщегоНазначения.СообщитьПользователю("Заполните {i}",,,, Отказ);',
+                 "        Отказ = Истина;", "    КонецЕсли;"]
+    body += ["КонецПроцедуры", "Процедура Служебная()", "    СообщитьПользователю(\"шум\");", "КонецПроцедуры"]
+    _write(cfg / "Documents/Док/Ext/ObjectModule.bsl", "\n".join(body) + "\n")
+    P._LINES_CACHE.clear()
+    meta = P.parse_object_metadata("Documents/Док/Ext/ObjectModule.bsl", cfg)
+    assert meta["validation_total"] == 40, "пара СообщитьПользователю + Отказ = Истина — одна проверка"
+    assert len(meta["validation_checks"]) == P.MAX_VALIDATION_CHECKS
+    assert all("Служебная" not in c for c in meta["validation_checks"])
+
+
+def test_meta_find(project, capsys):
+    out, _ = _run(capsys, "meta", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", "--find", "брак")
+    assert "Исключить брак" in out and "ПолеСклад" not in out
+
+
+# ------------------------------------------------------------------ inspect / callers
+
+def test_inspect_callers_scheduled_job_and_no_stale_wording(project, capsys):
+    out, _ = _run(capsys, "inspect", "CommonModules/РегЗадания/Ext/Module.bsl")
+    assert "Регламентное задание" in out and "ScheduledJobs/Движения.xml" in out
+    assert "МодульВнеПроцедур" not in out
+
+
+def test_inspect_deleted_procedure_with_dangling_call(project, capsys):
+    out, _ = _run(capsys, "inspect", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl")
+    assert "Удалённые процедуры: `РасчетМаржи`" in out
+    assert "ВНИМАНИЕ" in out and "РасчетМаржи(Неопределено)" in out, "остался вызов удалённой процедуры"
+    assert "← событие «ПриИзменении» элемента «Исключить брак»" in out
+
+
+def test_inspect_new_module_has_toc_and_not_whole_code_as_proc(project, capsys):
+    out, _ = _run(capsys, "inspect", "Documents/Док/Ext/ObjectModule.bsl")
+    assert "Оглавление нового модуля" in out and "`ПередЗаписью` [локальная]" in out
+
+
+def test_inspect_respects_max_lines(project, capsys):
+    out, _ = _run(capsys, "inspect", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", "--max-lines", "5")
+    assert "усечено" in out or "лимит 5 строк" in out
+
+
+def test_read_proc_of_deleted_gives_hint(project, capsys):
+    out, _ = _run(capsys, "read-proc", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", "РасчетМаржи")
+    assert "ERROR" in out and "блоке «Было»" in out
+
+
+def test_summary_lists_new_modules_and_deleted_only(project, capsys):
+    out, _ = _run(capsys, "summary")
+    assert "новый модуль" in out and "Новые объекты «Роль» (3)" in out
+
+
+# ------------------------------------------------------------------ diff-raw
+
+def test_diff_raw_breadcrumb_and_skip(project, capsys):
+    out, _ = _run(capsys, "diff-raw", "РасчетМаржи", "--context", "3")
+    assert "# путь:" in out and "Модуль формы" in out
+    out2, _ = _run(capsys, "diff-raw", "РасчетМаржи", "--skip", "5")
+    assert "ничего не осталось" in out2
+
+
+# ------------------------------------------------------------------ lint-plan
+
+GOOD_PLAN = """# 1. Сводка
+
+## 1.1 Резюме
+Текст.
+
+## 1.2 Дефекты
+
+| ID | Суть |
+| --- | --- |
+| Д1 | Проблема в `ВыгрузитьДвижения` |
+| Д2 | Другая проблема |
+
+## 1.3 Трассировка
+Текст.
+
+# 2. Подготовка
+# 3. Чек-лист
+
+| ID | Сценарий | Ожидаемый результат |
+| --- | --- | --- |
+| 1 | Запись (Д1) | Запись выполняется (Д2) |
+
+# 4. Регрессия
+# 5. Негативные
+"""
+
+
+def test_lint_plan_ok(project, capsys):
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 0, out
+
+
+def test_lint_plan_finds_defects(project, capsys):
+    bad = GOOD_PLAN.replace("| Д1 | Проблема в `ВыгрузитьДвижения` |\n", "| Д1 | Проблема в `ВыгрузитьДвижения` |\n\n")
+    bad = bad.replace("Запись выполняется (Д2)", "Запись выполняется; процедура ВыгрузитьДвижения(Настройки) отработала, стр. 15")
+    bad += "\nОстатки на Cada день и Administración.\n<!-- SECTION_3 -->\n"
+    (project / "TEST_PLAN.md").write_text(bad, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1
+    assert "пустая строка внутри таблицы" in out
+    assert "диакритикой" in out
+    assert "SECTION_N" in out
+    assert "в «Ожидаемом результате»" in out
+
+
+def test_lint_plan_numbering_gap(project, capsys):
+    plan = GOOD_PLAN.replace("| Д2 | Другая проблема |", "| Д2 | (1) первое (3) третье |")
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "с пропусками" in out
+
+
+# ------------------------------------------------------------------ lint-plan: уровни заголовков и известные имена
+
+def test_lint_plan_accepts_any_heading_level(project, capsys):
+    plan = GOOD_PLAN.replace("# 1. Сводка", "## 1. Сводка").replace("## 1.1 Резюме", "### 1.1 Резюме") \
+                    .replace("## 1.2 Дефекты", "### 1.2 Дефекты").replace("## 1.3 Трассировка", "### 1.3 Трассировка")
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert "нет обязательного заголовка" not in out, out
+
+
+def test_lint_plan_does_not_flag_standard_and_metadata_names(project, capsys):
+    plan = GOOD_PLAN + "\nСм. `ОбработкаПроведения`, `ПриЗаписи` и справочник `Док`.\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "ОбработкаПроведения" not in out and "ПриЗаписи" not in out
+
+
+def test_lint_plan_flags_invented_identifier_and_missing_status(project, capsys):
+    plan = GOOD_PLAN.replace("| ID | Суть |\n| --- | --- |", "| ID | Модуль | Суть проблемы | Где в ТЗ |\n| --- | --- | --- | --- |") \
+                    .replace("| Д1 | Проблема в `ВыгрузитьДвижения` |", "| Д1 | м | Проблема в `ВыгрузитьДвиженияДляЧикаго`, ДатаОконцания | ТЗ |") \
+                    .replace("| Д2 | Другая проблема |", "| Д2 | м | другая | ТЗ |")
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "нет колонки «Статус»" in out
+    assert "ВыгрузитьДвиженияДляЧикаго" in out, "имя, которого нет ни в diff, ни в модулях, должно попасть в предупреждения"
+
+
+# ------------------------------------------------------------------ resolve
+
+def test_resolve_form_builtin_is_not_a_defect(project, capsys):
+    out, _ = _run(capsys, "resolve", "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", "ПроверитьЗаполнение")
+    assert "Встроенный метод формы" in out and "не дефект" in out
+
+
+def test_resolve_local_global_and_missing(project, capsys):
+    rel = "Documents/Док/Forms/Ф/Ext/Form/Module.bsl"
+    out, _ = _run(capsys, "resolve", rel, "РасчётЦены")
+    assert "Определена в этом модуле" in out
+    out, _ = _run(capsys, "resolve", rel, "ГлобальнаяПроцедура")
+    assert "глобальном общем модуле `Глоб`" in out
+    out, _ = _run(capsys, "resolve", rel, "НесуществующаяПроцедура")
+    assert "определения нет" in out and "Не заявляйте дефект" in out
+
+
+# ------------------------------------------------------------------ bundle
+
+def test_bundle_has_full_code_and_dependencies(project, capsys):
+    out, code = _run(capsys, "bundle")
+    assert code == 0
+    assert "# МОДУЛЬ `Documents/Док/Forms/Ф/Ext/Form/Module.bsl`" in out
+    assert "ЗАВИСИМОСТИ" in out and "`Утилиты.Округлить`" in out and "Возврат Окр(Х, 2);" in out
+    assert "Удалённые процедуры: `РасчетМаржи`" in out
+
+
+# ------------------------------------------------------------------ привязка аргументов, префикс менеджера, маркеры
+
+def test_bind_call_uses_defaults_for_skipped_arguments():
+    lines = [
+        "Процедура Выгрузить(Знач А, Знач Б = Истина, Знач В = Истина) Экспорт",
+        "КонецПроцедуры",
+        "    Модуль.Выгрузить(Х, , Ложь);",
+        "    Модуль.Выгрузить(Х, Ложь);",
+        "    Модуль.Выгрузить(",
+        "        Х, // комментарий (со скобкой",
+        '        ?(Да, "а,б", Нет));',
+    ]
+    sig = P.parse_signature(lines, "Выгрузить")
+    assert [p["default"] for p in sig] == [None, "Истина", "Истина"]
+    bound, _ = P.bind_call(sig, P.call_args_at(lines, 3, "Выгрузить"))
+    assert bound[1].startswith("Б = Истина (пропущен") and bound[2] == "В = Ложь"
+    bound, _ = P.bind_call(sig, P.call_args_at(lines, 4, "Выгрузить"))
+    assert bound[1] == "Б = Ложь" and "не передан" in bound[2]
+    args = P.call_args_at(lines, 5, "Выгрузить")
+    assert len(args) == 2 and args[1].startswith("?(Да")
+
+
+def test_callers_prints_argument_binding(project, capsys):
+    cfg = project / "config-dump"
+    _write(cfg / "CommonModules/Сервис/Ext/Module.bsl",
+           "Процедура Выгрузить(Знач Настройки, Знач Документы = Истина, Знач Справочники = Истина) Экспорт\nКонецПроцедуры\n")
+    _write(cfg / "CommonModules/Задания/Ext/Module.bsl",
+           "Процедура А()\n    Сервис.Выгрузить(Н, ,Ложь);\nКонецПроцедуры\n")
+    P._BSL_FILES_CACHE.clear()
+    out, _ = _run(capsys, "callers", "CommonModules/Сервис/Ext/Module.bsl", "Выгрузить")
+    assert "Документы = Истина (пропущен → значение по умолчанию)" in out and "Справочники = Ложь" in out
+
+
+def test_manager_exports_are_searched_with_qualified_prefix(project, capsys):
+    cfg = project / "config-dump"
+    _write(cfg / "DataProcessors/Обр/Ext/ManagerModule.bsl", "Функция Данные(Знач П) Экспорт\nКонецФункции\n")
+    _write(cfg / "DataProcessors/Обр/Forms/Ф/Ext/Form/Module.bsl",
+           "Функция Данные()\nКонецФункции\nПроцедура Б()\n    Т = Данные();\nКонецПроцедуры\n")
+    _write(cfg / "CommonModules/Вызов/Ext/Module.bsl", "Процедура В()\n    Т = Обработки.Обр.Данные(1);\nКонецПроцедуры\n")
+    P._BSL_FILES_CACHE.clear()
+    out, _ = _run(capsys, "callers", "DataProcessors/Обр/Ext/ManagerModule.bsl", "Данные")
+    assert "CommonModules/Вызов/Ext/Module.bsl:2" in out
+    assert "Forms/Ф/Ext/Form/Module.bsl" not in out, "одноимённая локальная процедура формы — не вызов менеджера"
+
+
+def test_lint_plan_ignores_marker_mentions_in_text(project, capsys):
+    plan = GOOD_PLAN + (
+        "\n## Саморевизия QA-аудитора\n"
+        "Маркеры `<!-- SECTION_N -->` и `<!-- AUDIT_SECTION -->` удалены; в конце стоит `<!-- END_OF_REPORT -->`.\n\n"
+        "<!-- END_OF_REPORT -->\n"
+    )
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "остались маркеры" not in out and "встречается" not in out and "не удалён" not in out, out
+
+
+def test_lint_plan_flags_standalone_markers(project, capsys):
+    plan = GOOD_PLAN + "\n<!-- SECTION_3 -->\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "остались маркеры" in out
+
+
+def test_lint_plan_warns_when_traceability_matrix_is_missing(project, capsys):
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "1.4" in out
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN.replace("# 2. Подготовка", "## 1.4 Матрица трассировки требований ТЗ\nТекст.\n\n# 2. Подготовка"), encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "нет подраздела 1.4" not in out
+
+
+def test_bundle_out_writes_utf8_file_and_reports_size(project, capsys):
+    out, code = _run(capsys, "bundle", "--out", "context.md")
+    assert code == 0 and "Записано: context.md" in out and "тыс. токенов" in out
+    raw = (project / "context.md").read_bytes()
+    assert raw[:2] not in (b"\xff\xfe", b"\xfe\xff"), "файл должен быть UTF-8, не UTF-16"
+    assert "# МОДУЛЬ `Documents/Док/Forms/Ф/Ext/Form/Module.bsl`" in raw.decode("utf-8")
