@@ -984,8 +984,14 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
 
     tracked_tags = (
         "InputField", "CheckBoxField", "Button", "RadioButtonField",
-        "Table", "SpreadSheetDocumentField", "LabelField", "Page", "UsualGroup"
+        "Table", "SpreadSheetDocumentField", "LabelField", "Page", "UsualGroup",
+        # декорации и прочие поля: код форм обращается к ним по имени (Элементы.ДекорацияХ.Заголовок = …)
+        "LabelDecoration", "PictureDecoration", "PictureField", "HTMLDocumentField", "TextDocumentField",
+        "FormattedDocumentField", "ProgressBarField", "TrackBarField", "CalendarField", "ChartField",
+        "GanttChartField", "PlannerField", "ColumnGroup", "ButtonGroup", "Popup", "Pages",
     )
+    # Эти элементы перечисляются даже без заголовка: их заголовок часто задаётся кодом, а имя нужно для проверки обращений.
+    always_listed = ("LabelDecoration", "PictureDecoration")
     def add_binding(handler: str, text: str) -> None:
         # Привязки имеют смысл только для модуля самой формы; ключ в нижнем регистре (1С регистр не различает).
         if is_form_module and handler:
@@ -1065,7 +1071,7 @@ def parse_object_metadata(bsl_rel_path: str, config_dir: Path, light: bool = Fal
                         flags.append("Скрыт по умолчанию")
                     flag_mark = f" [{', '.join(flags)}]" if flags else ""
 
-                    if title or dpath or cmd_name:
+                    if title or dpath or cmd_name or tag in always_listed:
                         ref = f"Путь: `{dpath}`" if dpath else (f"Команда: `{cmd_name}`" if cmd_name else "")
                         suffix = f"{ref}, Имя: `{name_attr}`" if ref else f"Имя: `{name_attr}`"
                         meta["form_elements"].append(f"{form_tag}{tag}: {disp_title}{flag_mark} ({suffix})")
@@ -1240,3 +1246,267 @@ def bind_call(params: list[dict], args: list[str]) -> tuple[list[str], list[str]
     if len(args) > len(params):
         warns.append(f"аргументов {len(args)}, а параметров {len(params)}")
     return out, warns
+
+
+# --------------------------------------------------------------------------- паспорт объекта, схемы компоновки, макеты
+
+def _local(tag: str) -> str:
+    return tag.split("}")[-1]
+
+
+def _kids(elem: ET.Element, name: str) -> list[ET.Element]:
+    return [c for c in elem if _local(c.tag) == name]
+
+
+def _kid(elem: ET.Element, name: str) -> ET.Element | None:
+    return next((c for c in elem if _local(c.tag) == name), None)
+
+
+def _xsi_type(elem: ET.Element) -> str:
+    for k, v in elem.attrib.items():
+        if k.endswith("}type") or k == "type":
+            return v
+    return ""
+
+
+def _title_ru(elem: ET.Element, tag: str = "title") -> str:
+    node = _kid(elem, tag)
+    if node is None:
+        return ""
+    for c in node.iter():
+        if _local(c.tag) == "content" and (c.text or "").strip():
+            return c.text.strip()
+    return (node.text or "").strip()
+
+
+def parse_dcs(xml_path: Path) -> dict | None:
+    """Схема компоновки данных (Template.xml отчёта): наборы с запросами, связи, вычисляемые поля, итоги, параметры, варианты."""
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (ET.ParseError, OSError):
+        return None
+    if _local(root.tag) != "DataCompositionSchema":
+        return None
+    out: dict = {"datasets": [], "links": [], "calculated": [], "totals": [], "parameters": [], "variants": []}
+
+    def add_dataset(ds: ET.Element, parent: str = "") -> None:
+        name = (_child_text(ds, "name") or "").strip()
+        query = _kid(ds, "query")
+        fields = []
+        for f in _kids(ds, "field"):
+            dp = _child_text(f, "dataPath")
+            if dp:
+                fields.append((dp, _title_ru(f)))
+        out["datasets"].append({
+            "name": f"{parent}{name}", "type": _xsi_type(ds),
+            "query": (query.text or "").strip() if query is not None else "",
+            "fields": fields,
+        })
+        for sub in _kids(ds, "item"):
+            add_dataset(sub, f"{parent}{name} / ")
+
+    for ds in _kids(root, "dataSet"):
+        add_dataset(ds)
+    for ln in _kids(root, "dataSetLink"):
+        out["links"].append((_child_text(ln, "sourceDataSet"), _child_text(ln, "sourceExpression"),
+                             _child_text(ln, "destinationDataSet"), _child_text(ln, "destinationExpression")))
+    for cf in _kids(root, "calculatedField"):
+        out["calculated"].append((_child_text(cf, "dataPath"), _child_text(cf, "expression"), _title_ru(cf)))
+    for tf in _kids(root, "totalField"):
+        out["totals"].append((_child_text(tf, "dataPath"), _child_text(tf, "expression")))
+    for pr in _kids(root, "parameter"):
+        value = _kid(pr, "value")
+        out["parameters"].append((_child_text(pr, "name"), _title_ru(pr),
+                                  (value.text or "").strip() if value is not None else "", _child_text(pr, "expression")))
+    for sv in _kids(root, "settingsVariant"):
+        settings = _kid(sv, "settings")
+        groupings: list[str] = []
+        selected: list[str] = []
+
+        def walk(node: ET.Element, depth: int) -> None:
+            for it in _kids(node, "item"):
+                if _xsi_type(it).endswith("StructureItemGroup"):
+                    gi = _kid(it, "groupItems")
+                    fields = [(_child_text(g, "field") or "(детальные записи)") for g in _kids(gi, "item")] if gi is not None else []
+                    groupings.append(f"уровень {depth}: {', '.join(fields) if fields else '(детальные записи)'}")
+                    walk(it, depth + 1)
+                else:
+                    walk(it, depth)
+
+        if settings is not None:
+            walk(settings, 1)
+            sel = _kid(settings, "selection")
+            if sel is not None:
+                selected = [x for x in (_child_text(i, "field") for i in _kids(sel, "item")) if x]
+        out["variants"].append({"name": _child_text(sv, "name"), "title": _title_ru(sv, "presentation"),
+                                "groupings": groupings, "selected": selected})
+    return out
+
+
+def format_dcs(d: dict, max_query_lines: int = 160) -> list[str]:
+    lines: list[str] = []
+    for ds in d["datasets"]:
+        lines.append(f"### Набор данных `{ds['name']}` ({ds['type'] or 'тип не указан'})")
+        if ds["query"]:
+            q = ds["query"].split("\n")
+            lines.append("```sql")
+            lines.extend(q[:max_query_lines])
+            if len(q) > max_query_lines:
+                lines.append(f"... [запрос усечён: {len(q)} строк]")
+            lines.append("```")
+        if ds["fields"]:
+            lines.append("Поля: " + "; ".join(f"`{p}`" + (f" «{t}»" if t else "") for p, t in ds["fields"][:60]))
+    if d["links"]:
+        lines.append("### Связи наборов")
+        lines.extend(f"- `{a}`.{b} = `{c}`.{e}" for a, b, c, e in d["links"])
+    if d["calculated"]:
+        lines.append("### Вычисляемые поля")
+        lines.extend(f"- `{p}` = {e}" + (f" «{t}»" if t else "") for p, e, t in d["calculated"])
+    if d["totals"]:
+        lines.append("### Ресурсы (итоги)")
+        lines.extend(f"- `{p}`: {e}" for p, e in d["totals"])
+    if d["parameters"]:
+        lines.append("### Параметры")
+        for n, t, v, e in d["parameters"]:
+            lines.append(f"- `{n}`" + (f" «{t}»" if t else "") + (f" = {v}" if v else "") + (f" (выражение: {e})" if e else ""))
+    if d["variants"]:
+        lines.append("### Варианты настроек")
+        for v in d["variants"]:
+            lines.append(f"- `{v['name']}`" + (f" «{v['title']}»" if v["title"] else ""))
+            if v["selected"]:
+                lines.append(f"  - Выводимые поля: {', '.join(v['selected'][:40])}")
+            lines.extend(f"  - Группировка, {g}" for g in v["groupings"])
+    return lines
+
+
+def parse_spreadsheet_areas(xml_path: Path) -> list[str] | None:
+    """Именованные области табличного макета (печатные формы). None — файл не табличный документ."""
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (ET.ParseError, OSError):
+        return None
+    if _local(root.tag) != "document":
+        return None
+    areas = []
+    for el in root.iter():
+        if _local(el.tag) == "namedItem":
+            nm = _child_text(el, "name")
+            if nm and nm not in areas:
+                areas.append(nm)
+    return areas
+
+
+_PASSPORT_SKIP = {
+    "Name", "Synonym", "Comment", "ObjectPresentation", "ExtendedObjectPresentation", "ListPresentation",
+    "ExtendedListPresentation", "Explanation", "ExplanationText", "UUID",
+}
+_CHILD_FLAGS = ("Indexing", "FillChecking", "DenyIncompleteValues", "Master", "MainFilter", "Use", "Mask")
+
+
+def _type_summary(props: ET.Element) -> str:
+    t = _kid(props, "Type")
+    if t is None:
+        return ""
+    names = [(c.text or "").strip().replace("cfg:", "") for c in t.iter() if _local(c.tag) == "Type" and (c.text or "").strip()]
+    q = {_local(c.tag): (c.text or "").strip() for c in t.iter() if _local(c.tag) in
+         ("Digits", "FractionDigits", "AllowedSign", "Length", "AllowedLength", "DateFractions")}
+    base = ", ".join(names) if names else "?"
+    if "Digits" in q:
+        base += f" {q['Digits']}.{q.get('FractionDigits', '0')}" + (f", знак: {q['AllowedSign']}" if q.get("AllowedSign") else "")
+    elif "Length" in q:
+        base += f" длина {q['Length']}" + (f" ({q['AllowedLength']})" if q.get("AllowedLength") else "")
+    elif "DateFractions" in q:
+        base += f" ({q['DateFractions']})"
+    return base
+
+
+def _child_object_line(el: ET.Element) -> str:
+    props = _kid(el, "Properties")
+    if props is None:
+        return ""
+    name = _child_text(props, "Name")
+    parts = [p for p in (_type_summary(props),) if p]
+    flags = []
+    for f in _CHILD_FLAGS:
+        v = _child_text(props, f)
+        if v and v not in ("DontCheck", "DontIndex", "false", "Auto", "DontUse"):
+            flags.append(f"{f}={v}")
+    return f"`{name}`" + (f" ({'; '.join(parts + flags)})" if parts or flags else "")
+
+
+def object_passport(ru_type: str, name: str, config_dir: Path) -> dict | None:
+    """Свойства и структура объекта метаданных из его XML (без привязки к конкретным тегам: скаляры выводятся как есть)."""
+    folder = META_TYPE_MAP.get(ru_type)
+    if not folder:
+        return None
+    xml = _find_object_xml(config_dir / folder, name)
+    if xml is None or not xml.exists():
+        return None
+    try:
+        root = ET.parse(xml).getroot()
+    except ET.ParseError:
+        return None
+    obj = root[0] if len(root) else root
+    props = _kid(obj, "Properties")
+    scalars, lists = [], []
+    if props is not None:
+        for c in props:
+            tag = _local(c.tag)
+            if tag in _PASSPORT_SKIP:
+                continue
+            kids = list(c)
+            if not kids and (c.text or "").strip():
+                scalars.append(f"{tag} = {c.text.strip()}")
+            elif kids and all(not list(k) and (k.text or "").strip() for k in kids) and len(kids) <= 12:
+                lists.append(f"{tag}: " + ", ".join(k.text.strip() for k in kids))
+    sections: dict[str, list[str]] = {}
+    child = _kid(obj, "ChildObjects")
+    templates: list[str] = []
+    if child is not None:
+        for el in child:
+            kind = _local(el.tag)
+            if kind in ("Attribute", "Dimension", "Resource"):
+                sections.setdefault({"Attribute": "Реквизиты", "Dimension": "Измерения", "Resource": "Ресурсы"}[kind], []).append(_child_object_line(el))
+            elif kind == "TabularSection":
+                tp = _kid(el, "Properties")
+                tname = _child_text(tp, "Name") if tp is not None else ""
+                inner = _kid(el, "ChildObjects")
+                cols = [_child_object_line(a) for a in _kids(inner, "Attribute")] if inner is not None else []
+                sections.setdefault("Табличные части", []).append(f"`{tname}`: " + ", ".join(cols))
+            elif kind in ("Form", "Command", "Template"):
+                ep = _kid(el, "Properties")
+                nm = (_child_text(ep, "Name") if ep is not None else "") or (el.text or "").strip()
+                sections.setdefault({"Form": "Формы", "Command": "Команды", "Template": "Макеты"}[kind], []).append(f"`{nm}`")
+                if kind == "Template":
+                    templates.append(nm)
+    obj_dir = config_dir / folder / name
+    tmpl_info = []
+    for tname in templates:
+        txml = obj_dir / "Templates" / tname / "Ext" / "Template.xml"
+        if not txml.exists():
+            tmpl_info.append(f"`{tname}`: файл Template.xml не найден (двоичный или иной макет)")
+            continue
+        dcs = parse_dcs(txml)
+        if dcs is not None:
+            tmpl_info.append(f"`{tname}`: схема компоновки данных (наборов: {len(dcs['datasets'])}); содержимое — ниже")
+            continue
+        areas = parse_spreadsheet_areas(txml)
+        tmpl_info.append(f"`{tname}`: табличный макет" + (f", именованные области: {', '.join(areas)}" if areas else ""))
+    return {"kind": ru_type, "name": name, "xml": xml, "scalars": scalars, "lists": lists, "sections": sections,
+            "templates": tmpl_info, "dcs_templates": [t for t in templates if (obj_dir / "Templates" / t / "Ext" / "Template.xml").exists()
+                                                       and parse_dcs(obj_dir / "Templates" / t / "Ext" / "Template.xml") is not None]}
+
+
+def format_passport(p: dict, max_scalars: int = 60) -> list[str]:
+    lines = [f"## Паспорт объекта `{p['kind']}.{p['name']}`"]
+    if p["scalars"]:
+        sc = p["scalars"][:max_scalars]
+        lines.append("Свойства: " + "; ".join(sc) + (f"; … (ещё {len(p['scalars']) - len(sc)})" if len(p["scalars"]) > len(sc) else ""))
+    lines.extend(p["lists"])
+    for title, items in p["sections"].items():
+        if title == "Макеты":
+            continue
+        lines.append(f"{title}: " + ("; ".join(items) if title != "Табличные части" else " | ".join(items)))
+    if p["templates"]:
+        lines.append("Макеты: " + "; ".join(p["templates"]))
+    return lines

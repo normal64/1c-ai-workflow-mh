@@ -12,6 +12,7 @@ sys.path.insert(0, str(BASE_DIR))
 from parser_1c import (
     PROC_END_RE,
     PROC_START_RE,
+    META_TYPE_MAP,
     _get_all_bsl_files,
     _read_clean_lines,
     bind_call,
@@ -21,7 +22,11 @@ from parser_1c import (
     find_local_callers,
     find_metadata_handlers,
     find_reverse_dependencies,
+    format_dcs,
+    format_passport,
     list_procedures,
+    object_passport,
+    parse_dcs,
     parse_diff,
     parse_object_metadata,
     parse_signature,
@@ -357,6 +362,12 @@ def cmd_summary(_args: argparse.Namespace) -> None:
         what = f"удалены процедуры: {', '.join(f'`{n}`' for n in names)}" if names else "удалены строки кода"
         print(f"- **{rel_path}** — только удаление кода, {what}; детали: `inspect {rel_path}`")
 
+    no_code = _reports_without_code(meta_changes)
+    if no_code:
+        print("\n## Объекты без кода")
+        for n in no_code:
+            print(f"- Отчёт `{n}`: модулей нет, логика — в схеме компоновки данных; смотрите `passport Отчет.{n}` (в `bundle` включено автоматически)")
+
     if meta_changes:
         compact = _compact_meta(meta_changes)
         print("\n## Изменения метаданных, форм и ролей")
@@ -533,6 +544,65 @@ _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _BAD_SCRIPTS = ("CJK", "ARABIC", "HEBREW", "GREEK", "DEVANAGARI", "THAI", "HANGUL", "HIRAGANA", "KATAKANA")
 
 
+_SEP_ANY_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def _is_separator(line: str) -> bool:
+    return "|" in line and bool(_SEP_ANY_RE.match(line))
+
+
+def _scan_tables(lines: list[str]) -> tuple[list[tuple[int, int]], list[str]]:
+    """Находит таблицы Markdown, в том числе без внешних вертикальных черт (`ID | Суть` / `--- | ---`).
+    Возвращает ([(строка шапки, конец_исключая)], ошибки разметки)."""
+    proper: list[tuple[int, int]] = []
+    problems: list[str] = []
+    n, i, in_fence = len(lines), 0, False
+    while i < n:
+        ln = lines[i]
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence:
+            i += 1
+            continue
+        if "|" in ln and i + 1 < n and _is_separator(lines[i + 1]) and not _is_separator(ln):
+            s, j = i, i + 2
+            while j < n and lines[j].strip() and "|" in lines[j]:
+                j += 1
+            proper.append((s, j))
+            ncols = len(_split_cells(lines[s]))
+            for k in range(s + 2, j):
+                got = len(_split_cells(lines[k]))
+                if got != ncols:
+                    problems.append(f"стр. {k + 1}: в строке таблицы {got} столбцов, в шапке {ncols}")
+            m = j
+            while m < n and not lines[m].strip():
+                m += 1
+            if (m > j and m < n and "|" in lines[m] and not lines[m].lstrip().startswith("#")
+                    and not (m + 1 < n and _is_separator(lines[m + 1])) and len(_split_cells(lines[m])) == ncols):
+                e = m
+                while e < n and lines[e].strip() and "|" in lines[e]:
+                    e += 1
+                problems.append(
+                    f"стр. {j + 1}–{m}: пустая строка внутри таблицы — строки с {m + 1} оторваны от шапки "
+                    f"(строка {s + 1}) и не отображаются как таблица"
+                )
+                i = e
+                continue
+            i = j
+            continue
+        if ln.lstrip().startswith("|"):
+            j = i
+            while j < n and lines[j].lstrip().startswith("|"):
+                j += 1
+            problems.append(f"стр. {i + 1}: у таблицы нет строки-разделителя `| --- |` после шапки")
+            i = j
+            continue
+        i += 1
+    return proper, problems
+
+
 def _split_cells(row: str) -> list[str]:
     body = row.strip()
     if body.startswith("|"):
@@ -601,33 +671,13 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
     warns: list[str] = []
 
     # --- таблицы
-    blocks, i = [], 0
-    while i < len(lines):
-        if lines[i].lstrip().startswith("|"):
-            j = i
-            while j < len(lines) and lines[j].lstrip().startswith("|"):
-                j += 1
-            blocks.append((i, j))
-            i = j
-        else:
-            i += 1
-    proper: list[tuple[int, int]] = []
-    for bi, (s, e) in enumerate(blocks):
-        if e - s >= 2 and _SEP_RE.match(lines[s + 1]):
-            proper.append((s, e))
-            ncols = len(_split_cells(lines[s]))
-            for k in range(s + 2, e):
-                if len(_split_cells(lines[k])) != ncols:
-                    errors.append(f"стр. {k + 1}: в строке таблицы {len(_split_cells(lines[k]))} столбцов, в шапке {ncols}")
-        else:
-            prev = blocks[bi - 1] if bi else None
-            if prev and prev in proper and all(not x.strip() for x in lines[prev[1]:s]):
-                errors.append(
-                    f"стр. {prev[1] + 1}–{s}: пустая строка внутри таблицы — строки с {s + 1} оторваны от шапки "
-                    f"(строка {prev[0] + 1}) и не отображаются как таблица"
-                )
-            else:
-                errors.append(f"стр. {s + 1}: у таблицы нет строки-разделителя `| --- |` после шапки")
+    proper, table_problems = _scan_tables(lines)
+    errors.extend(table_problems)
+
+    no_markup = (not any(re.match(r"^#{1,6}\s", ln) for ln in lines) and not proper and len([x for x in lines if x.strip()]) >= 30)
+    if no_markup:
+        errors.append("в файле нет разметки Markdown (ни заголовков `#`, ни таблиц): вероятно, текст скопирован из чата выделением. "
+                      "Используйте кнопку «Копировать» у сообщения или попросите модель вернуть документ в блоке кода ````markdown")
 
     # --- структура и маркеры
     for pat, title in [
@@ -635,7 +685,7 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
         (r"^#{1,6}\s*2\.(?!\d)", "раздел 2"), (r"^#{1,6}\s*3\.(?!\d)", "раздел 3"),
         (r"^#{1,6}\s*4\.(?!\d)", "раздел 4"), (r"^#{1,6}\s*5\.(?!\d)", "раздел 5"),
     ]:
-        if not re.search(pat, text, re.MULTILINE):
+        if not no_markup and not re.search(pat, text, re.MULTILINE):
             errors.append(f"нет обязательного заголовка: {title}")
     if not re.search(r"^#{1,6}\s*1\.4\b", text, re.MULTILINE):
         warns.append("нет подраздела 1.4 «Матрица трассировки требований ТЗ» — без неё не видны требования без реализации в коде")
@@ -679,12 +729,12 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
 
     # --- таблица дефектов должна различать подтверждённое и гипотезы
     for (s, e) in proper:
-        if re.match(r"^\|\s*ID\s*\|", lines[s]) and "Суть проблемы" in lines[s] and "Статус" not in lines[s]:
+        if re.match(r"^\|?\s*ID\s*\|", lines[s]) and "Суть проблемы" in lines[s] and "Статус" not in lines[s]:
             warns.append(f"стр. {s + 1}: в таблице дефектов нет колонки «Статус» (подтверждено кодом / гипотеза для проверки на стенде)")
 
     # --- идентификаторы и ссылки на дефекты
     corpus, changed_procs = _plan_corpus()
-    defined = {d.replace("-", "") for d in re.findall(r"^\|\s*(Д-?\d+)\s*\|", text, re.MULTILINE)}
+    defined = {d.replace("-", "") for d in re.findall(r"^\|?\s*(Д-?\d+)\s*\|", text, re.MULTILINE)}
     referenced = set(re.findall(r"\bД-?(\d+)\b", text))
     for num in sorted({f"Д{x}" for x in referenced} - defined, key=lambda x: int(x[1:])):
         warns.append(f"ссылка на дефект {num}, которого нет в таблице 1.2")
@@ -736,7 +786,7 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
             if len(nums) >= 2 and nums != list(range(1, max(nums) + 1)):
                 warns.append(f"стр. {k + 1}: нумерация (…) в ячейке с пропусками: {nums}")
     for k, ln in enumerate(lines, start=1):
-        if re.match(r"^\|\s*Д-?\d+\s*\|", ln):
+        if re.match(r"^\|?\s*Д-?\d+\s*\|", ln):
             nums = sorted(int(x) for x in re.findall(r"\((\d+)\)", ln))
             if len(nums) >= 2 and nums != list(range(1, max(nums) + 1)):
                 warns.append(f"стр. {k}: нумерация пунктов дефекта с пропусками: {nums} (удалён пункт без перенумерации?)")
@@ -752,6 +802,76 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
         print("\nЗамечаний нет.")
     if errors:
         raise SystemExit(1)
+
+
+# --------------------------------------------------------------------------- паспорт объекта и схемы компоновки
+
+_NEW_OBJ_RE = re.compile(r"^Новый объект метаданных: `([^.`]+)\.([^`.]+)`$")
+PASSPORT_TYPES = {"Документ", "РегистрСведений", "РегистрНакопления", "РегистрБухгалтерии", "РегистрРасчета", "Справочник",
+                  "Отчет", "Обработка", "ПланВидовХарактеристик", "БизнесПроцесс", "Задача"}
+_FOLDER_TO_RU = {v: k for k, v in META_TYPE_MAP.items()}
+
+
+def _passport_lines(ru_type: str, name: str) -> list[str]:
+    p = object_passport(ru_type, name, CONFIG_DIR)
+    if p is None:
+        return []
+    lines = format_passport(p)
+    obj_dir = CONFIG_DIR / META_TYPE_MAP[ru_type] / name
+    for tname in p["dcs_templates"]:
+        dcs = parse_dcs(obj_dir / "Templates" / tname / "Ext" / "Template.xml")
+        if dcs:
+            lines.append(f"\n## Схема компоновки данных `{ru_type}.{name}`, макет `{tname}`")
+            lines.extend(format_dcs(dcs))
+    return lines
+
+
+def _new_objects(meta_changes: list[str]) -> list[tuple[str, str]]:
+    out = []
+    for mc in meta_changes:
+        m = _NEW_OBJ_RE.match(mc)
+        if m and m.group(1) in PASSPORT_TYPES and (m.group(1), m.group(2)) not in out:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def _report_names(meta_changes: list[str], module_paths: list[str]) -> list[str]:
+    names = []
+    for mc in meta_changes:
+        for m in re.finditer(r"Отчет\.([^\s`.→:]+)", mc):
+            if m.group(1) not in names:
+                names.append(m.group(1))
+    for p in module_paths:
+        parts = Path(p).parts
+        if len(parts) > 1 and parts[0] == "Reports" and parts[1] not in names:
+            names.append(parts[1])
+    return names
+
+
+def _reports_without_code(meta_changes: list[str]) -> list[str]:
+    res = []
+    for _, name in [o for o in _new_objects(meta_changes) if o[0] == "Отчет"]:
+        folder = CONFIG_DIR / "Reports" / name
+        if folder.exists() and not list(folder.rglob("*.bsl")):
+            res.append(name)
+    return res
+
+
+def cmd_passport(args: argparse.Namespace) -> None:
+    raw = args.object.strip().replace("\\", "/")
+    if "." in raw and "/" not in raw:
+        ru, name = raw.split(".", 1)
+    elif "/" in raw:
+        parts = [x for x in raw.split("/") if x]
+        ru, name = _FOLDER_TO_RU.get(parts[0], parts[0]), parts[1] if len(parts) > 1 else ""
+    else:
+        print("ERROR: укажите объект как `Тип.Имя` (например, `Отчет.ПланФактПродаж`) или `Reports/Имя`.")
+        raise SystemExit(1)
+    lines = _passport_lines(ru, name)
+    if not lines:
+        print(f"ERROR: объект `{ru}.{name}` не найден в config-dump (проверьте тип и имя; типы: {', '.join(sorted(META_TYPE_MAP))[:200]}).")
+        raise SystemExit(1)
+    print("\n".join(lines))
 
 
 # --------------------------------------------------------------------------- resolve
@@ -852,7 +972,7 @@ def cmd_bundle(args: argparse.Namespace) -> None:
 
 def _bundle_body(args: argparse.Namespace) -> None:
     diff_file = _get_diff_file()
-    diff_data, _, deleted = parse_diff(diff_file, CONFIG_DIR)
+    diff_data, bundle_meta, deleted = parse_diff(diff_file, CONFIG_DIR)
     modules = list(diff_data) + [p for p in deleted if p not in diff_data]
     print("# Контекст доработки (собран автоматически)\n")
     print("Приложите отдельно `input/tz.md`. Ниже: сводка изменений, затем по каждому модулю — метаданные, вызывающие, "
@@ -875,6 +995,18 @@ def _bundle_body(args: argparse.Namespace) -> None:
         text = _capture(_print_diff_and_callers, rel, True, meta, args.max_lines, args.max_lines)
         code_chunks.append(text)
         print(text)
+
+    passports = _new_objects(bundle_meta)
+    reports = [n for n in _report_names(bundle_meta, modules) if ("Отчет", n) not in passports]
+    passports += [("Отчет", n) for n in reports]
+    blocks = [(ru, nm, _passport_lines(ru, nm)) for ru, nm in passports[:10]]
+    blocks = [b for b in blocks if b[2]]
+    if blocks:
+        print("\n\n---\n# ПАСПОРТА НОВЫХ ОБЪЕКТОВ И СХЕМЫ ОТЧЁТОВ\n")
+        print("Свойства объектов, макеты (области печатных форм) и схемы компоновки данных отчётов: то, чего нет в модулях. "
+              "Имена свойств — как в выгрузке (Periodicity, WriteMode, RealTimePosting и т.д.).\n")
+        for _, _, lines in blocks:
+            print("\n".join(lines) + "\n")
 
     common = CONFIG_DIR / "CommonModules"
     if common.exists():
@@ -954,6 +1086,10 @@ def main() -> None:
     p_raw.add_argument("--context", type=int, default=35, help="Сколько строк показывать после совпадения")
     p_raw.add_argument("--skip", type=int, default=0, help="Пропустить первые N совпадений (пагинация)")
     p_raw.set_defaults(func=cmd_diff_raw)
+
+    p_pass = sub.add_parser("passport", help="Свойства, структура, макеты и схема компоновки объекта: `Отчет.Имя`, `Документ.Имя`")
+    p_pass.add_argument("object", help="Тип.Имя (Отчет.ПланФакт) или Reports/Имя")
+    p_pass.set_defaults(func=cmd_passport)
 
     p_res = sub.add_parser("resolve", help="Где определено имя процедуры: модуль, глобальный общий модуль, встроенный метод формы или нигде")
     p_res.add_argument("path", help="Относительный путь к .bsl, из которого имя вызывается")

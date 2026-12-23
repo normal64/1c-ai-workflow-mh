@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 CYR = re.compile(r"[А-Яа-яЁё]")
@@ -33,6 +34,7 @@ QUOTED_RE = re.compile(r"«([^»\n]{2,120})»")
 BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 CODE_RE = re.compile(r"\b([ВБ]\d+)\b")
 STOP_PHRASES = {"да", "нет", "все", "любой", "любая"}
+BAD_SCRIPTS = ("CJK", "ARABIC", "HEBREW", "GREEK", "DEVANAGARI", "THAI", "HANGUL", "HIRAGANA", "KATAKANA")
 REQUIRED_COLUMNS = ["Пункт ТЗ", "Точка входа", "Услови", "Действие", "Где смотреть"]
 UI_COLUMNS = ("Точка входа", "Действие", "Как открыть")
 
@@ -62,18 +64,60 @@ def split_cells(row: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
-def table_blocks(lines: list[str]) -> list[tuple[int, int]]:
-    blocks, i = [], 0
-    while i < len(lines):
-        if lines[i].lstrip().startswith("|"):
-            j = i
-            while j < len(lines) and lines[j].lstrip().startswith("|"):
-                j += 1
-            blocks.append((i, j))
-            i = j
-        else:
+SEP_ANY_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def is_separator(line: str) -> bool:
+    return "|" in line and bool(SEP_ANY_RE.match(line))
+
+
+def scan_tables(lines: list[str]) -> tuple[list[tuple[int, int]], list[str]]:
+    """Таблицы Markdown, в том числе без внешних вертикальных черт (`A | B` / `--- | ---`).
+    Возвращает ([(строка шапки, конец_исключая)], ошибки разметки)."""
+    proper: list[tuple[int, int]] = []
+    problems: list[str] = []
+    n, i, in_fence = len(lines), 0, False
+    while i < n:
+        ln = lines[i]
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
             i += 1
-    return blocks
+            continue
+        if in_fence:
+            i += 1
+            continue
+        if "|" in ln and i + 1 < n and is_separator(lines[i + 1]) and not is_separator(ln):
+            s, j = i, i + 2
+            while j < n and lines[j].strip() and "|" in lines[j]:
+                j += 1
+            proper.append((s, j))
+            ncols = len(split_cells(lines[s]))
+            for k in range(s + 2, j):
+                got = len(split_cells(lines[k]))
+                if got != ncols:
+                    problems.append(f"стр. {k + 1}: в строке таблицы {got} столбцов, в шапке {ncols}")
+            m = j
+            while m < n and not lines[m].strip():
+                m += 1
+            if (m > j and m < n and "|" in lines[m] and not lines[m].lstrip().startswith("#")
+                    and not (m + 1 < n and is_separator(lines[m + 1])) and len(split_cells(lines[m])) == ncols):
+                e = m
+                while e < n and lines[e].strip() and "|" in lines[e]:
+                    e += 1
+                problems.append(f"стр. {j + 1}–{m}: пустая строка внутри таблицы — строки с {m + 1} оторваны от шапки")
+                i = e
+                continue
+            i = j
+            continue
+        if ln.lstrip().startswith("|"):
+            j = i
+            while j < n and lines[j].lstrip().startswith("|"):
+                j += 1
+            problems.append(f"стр. {i + 1}: у таблицы нет строки-разделителя `| --- |` после шапки")
+            i = j
+            continue
+        i += 1
+    return proper, problems
 
 
 def check(plan_path: Path, context_path: Path | None, tz_path: Path | None) -> tuple[list[str], list[str], list[str]]:
@@ -92,22 +136,11 @@ def check(plan_path: Path, context_path: Path | None, tz_path: Path | None) -> t
         warns.append("context.md не найден — названия интерфейса и идентификаторы не проверены (укажите `--context`)")
 
     # ---------------------------------------------------------------- таблицы
-    blocks = table_blocks(lines)
-    proper: list[tuple[int, int]] = []
-    for bi, (s, e) in enumerate(blocks):
-        if e - s >= 2 and SEP_RE.match(lines[s + 1]):
-            proper.append((s, e))
-            ncols = len(split_cells(lines[s]))
-            for k in range(s + 2, e):
-                n = len(split_cells(lines[k]))
-                if n != ncols:
-                    errors.append(f"стр. {k + 1}: в строке таблицы {n} столбцов, в шапке {ncols}")
-        else:
-            prev = blocks[bi - 1] if bi else None
-            if prev and prev in proper and all(not x.strip() for x in lines[prev[1]:s]):
-                errors.append(f"стр. {prev[1] + 1}–{s}: пустая строка внутри таблицы — строки с {s + 1} оторваны от шапки")
-            else:
-                errors.append(f"стр. {s + 1}: у таблицы нет строки-разделителя `| --- |` после шапки")
+    proper, table_problems = scan_tables(lines)
+    errors.extend(table_problems)
+    if not proper and not any(ln.lstrip().startswith("#") for ln in lines) and len([x for x in lines if x.strip()]) >= 20:
+        errors.append("в файле нет разметки Markdown (ни заголовков, ни таблиц): вероятно, текст скопирован из чата выделением; "
+                      "используйте кнопку «Копировать» или попросите модель вернуть документ в блоке кода ````markdown")
 
     matrix_tables = []
     for (s, e) in proper:
@@ -195,6 +228,10 @@ def check(plan_path: Path, context_path: Path | None, tz_path: Path | None) -> t
                 errors.append(f"стр. {n}: слово `{w}` смешивает кириллицу и латиницу (повреждённый идентификатор или опечатка)")
             elif ACCENT.fullmatch(w):
                 errors.append(f"стр. {n}: слово `{w}` содержит символы с диакритикой (искажение при генерации)")
+        for ch in ln:
+            if unicodedata.name(ch, "").split(" ")[0] in BAD_SCRIPTS:
+                errors.append(f"стр. {n}: символ `{ch}` чужой письменности (искажение при генерации)")
+                break
 
     # ---------------------------------------------------------------- покрытие ТЗ
     if tz_raw and first_col_tz:

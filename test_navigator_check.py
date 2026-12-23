@@ -126,3 +126,30 @@ def test_main_exit_codes_and_utf16_context(tmp_path, capsys):
 def test_example_file_is_structurally_valid_without_context():
     errors, warns, _ = N.check(HERE / "NAVIGATOR_EXAMPLE.md", None, None)
     assert errors == [], errors
+
+
+def test_tables_without_outer_pipes_are_recognised(tmp_path):
+    body = ("# Навигатор\n\n## 0\nКод | Точка входа | Как открыть | Основание\n--- | --- | --- | ---\n"
+            "В1 | Форма | Команда «Выполнить выгрузку за период» | сводка\n\n## 1\n"
+            "Код | Условие | Как подготовить | Ветка\n--- | --- | --- | ---\nБ1 | Настройки | создать | продолжение\n\n"
+            "## 2\n№ | Пункт ТЗ | Точка входа | Условия в базе | Действие в интерфейсе | Где смотреть результат | Опора в коде\n"
+            "--- | --- | --- | --- | --- | --- | ---\n"
+            "1 | п.1 выгрузка | В1 | Б1 | 1) нажать «Выполнить выгрузку за период» | файл | `Менеджер.ВыполнитьВыгрузкуЗаПериод`\n")
+    errors, warns, info = _run(tmp_path, body)
+    assert errors == [], errors
+    assert "строк матрицы: 1" in info[0]
+
+
+def test_blank_line_inside_pipeless_table_is_error(tmp_path):
+    body = ("# Навигатор\n\n## 2\n№ | Пункт ТЗ | Точка входа | Условия в базе | Действие в интерфейсе | Где смотреть результат | Опора в коде\n"
+            "--- | --- | --- | --- | --- | --- | ---\n1 | п.1 | В1 | Б1 | а | б | в\n\n2 | п.2 | В1 | Б1 | а | б | в\n")
+    errors, _, _ = _run(tmp_path, body)
+    assert any("пустая строка внутри таблицы" in e for e in errors)
+
+
+def test_markdown_less_text_and_foreign_script_are_errors(tmp_path):
+    plain = "\n".join(["Строка без разметки"] * 25)
+    errors, _, _ = _run(tmp_path, plain)
+    assert any("нет разметки Markdown" in e for e in errors)
+    errors, _, _ = _run(tmp_path, _doc([GOOD_ROW.replace("файл в каталоге", "файл 回 каталог")]))
+    assert any("чужой письменности" in e for e in errors)

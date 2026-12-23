@@ -64,6 +64,9 @@ DIFF = "\r\n".join([
     '\t\t\t\t""',
     '\t\t\t\t"// конец"',
     '\t\t\t\t""',
+    "\t\t- <--Отчет.ПланФакт",
+    "\t\t\t- <--Отчет.ПланФакт.Макет.ОсновнаяСхемаКомпоновкиДанных",
+    "\t\t- <--РегистрСведений.ПланКонтр",
     "\t\t- <--Справочник.Настройки",
     "\t\t\t- <--Справочник.Настройки.Реквизит.Сервер",
     "\t\t\t- <--Справочник.Настройки.Реквизит.Порт",
@@ -137,6 +140,41 @@ def project(tmp_path, monkeypatch):
         780: ["ФлагБрак = Ложь;"],
     }
     _write(cfg / "Documents/Док/Forms/Ф/Ext/Form/Module.bsl", _module(800, body))
+
+    ns = ('xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" '
+          'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"')
+    _write(cfg / "InformationRegisters/ПланКонтр.xml", f"""<MetaDataObject {ns}><InformationRegister uuid="1"><Properties>
+<Name>ПланКонтр</Name><InformationRegisterPeriodicity>Month</InformationRegisterPeriodicity><WriteMode>RecorderSubordinate</WriteMode>
+<EnableTotalsSliceLast>true</EnableTotalsSliceLast></Properties><ChildObjects>
+<Dimension uuid="2"><Properties><Name>Контрагент</Name><Type><v8:Type>cfg:CatalogRef.Контрагенты</v8:Type></Type><Indexing>Index</Indexing></Properties></Dimension>
+<Resource uuid="3"><Properties><Name>Сумма</Name><Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>15</v8:Digits>
+<v8:FractionDigits>2</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign></v8:NumberQualifiers></Type></Properties></Resource>
+</ChildObjects></InformationRegister></MetaDataObject>""")
+    _write(cfg / "Reports/ПланФакт.xml", f"""<MetaDataObject {ns}><Report uuid="4"><Properties><Name>ПланФакт</Name></Properties><ChildObjects>
+<Template>ОсновнаяСхемаКомпоновкиДанных</Template><Template>Печать</Template><Command uuid="5"><Properties><Name>Открыть</Name></Properties></Command></ChildObjects></Report></MetaDataObject>""")
+    _write(cfg / "Reports/ПланФакт/Templates/ОсновнаяСхемаКомпоновкиДанных/Ext/Template.xml", """<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"
+ xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<dataSource><name>ИсточникДанных1</name></dataSource>
+<dataSet xsi:type="DataSetQuery"><name>План</name>
+<field xsi:type="DataSetFieldField"><dataPath>Контрагент</dataPath><field>Контрагент</field><title><v8:item><v8:lang>ru</v8:lang><v8:content>Клиент</v8:content></v8:item></title></field>
+<dataSource>ИсточникДанных1</dataSource>
+<query>ВЫБРАТЬ
+    План.Контрагент КАК Контрагент,
+    План.Сумма КАК План
+ИЗ
+    РегистрСведений.ПланКонтр КАК План</query></dataSet>
+<dataSetLink><sourceDataSet>План</sourceDataSet><destinationDataSet>Факт</destinationDataSet><sourceExpression>Контрагент</sourceExpression><destinationExpression>Контрагент</destinationExpression></dataSetLink>
+<calculatedField><dataPath>ПроцентВыполнения</dataPath><expression>Факт / План * 100</expression></calculatedField>
+<totalField><dataPath>План</dataPath><expression>Сумма(План)</expression></totalField>
+<parameter><name>НачалоПериода</name><title><v8:item><v8:lang>ru</v8:lang><v8:content>Начало периода</v8:content></v8:item></title></parameter>
+<settingsVariant><dcsset:name>Основной</dcsset:name>
+<dcsset:presentation xsi:type="v8:LocalStringType"><v8:item><v8:lang>ru</v8:lang><v8:content>Основной вариант</v8:content></v8:item></dcsset:presentation>
+<dcsset:settings><dcsset:selection><dcsset:item xsi:type="dcsset:SelectedItemField"><dcsset:field>Контрагент</dcsset:field></dcsset:item></dcsset:selection>
+<dcsset:item xsi:type="dcsset:StructureItemGroup"><dcsset:groupItems><dcsset:item xsi:type="dcsset:GroupItemField"><dcsset:field>Отдел</dcsset:field></dcsset:item></dcsset:groupItems>
+<dcsset:item xsi:type="dcsset:StructureItemGroup"><dcsset:groupItems><dcsset:item xsi:type="dcsset:GroupItemField"><dcsset:field>Контрагент</dcsset:field></dcsset:item></dcsset:groupItems></dcsset:item>
+</dcsset:item></dcsset:settings></settingsVariant></DataCompositionSchema>""")
+    _write(cfg / "Reports/ПланФакт/Templates/Печать/Ext/Template.xml", """<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<namedItem xsi:type="NamedItemCells"><name>Шапка</name></namedItem><namedItem xsi:type="NamedItemCells"><name>Строка</name></namedItem></document>""")
 
     monkeypatch.setattr(Q, "BASE_DIR", tmp_path)
     monkeypatch.setattr(Q, "CONFIG_DIR", cfg)
@@ -398,3 +436,208 @@ def test_bundle_has_full_code_and_dependencies(project, capsys):
     assert "# МОДУЛЬ `Documents/Док/Forms/Ф/Ext/Form/Module.bsl`" in out
     assert "ЗАВИСИМОСТИ" in out and "`Утилиты.Округлить`" in out and "Возврат Окр(Х, 2);" in out
     assert "Удалённые процедуры: `РасчетМаржи`" in out
+
+
+# ------------------------------------------------------------------ привязка аргументов, префикс менеджера, маркеры
+
+def test_bind_call_uses_defaults_for_skipped_arguments():
+    lines = [
+        "Процедура Выгрузить(Знач А, Знач Б = Истина, Знач В = Истина) Экспорт",
+        "КонецПроцедуры",
+        "    Модуль.Выгрузить(Х, , Ложь);",
+        "    Модуль.Выгрузить(Х, Ложь);",
+        "    Модуль.Выгрузить(",
+        "        Х, // комментарий (со скобкой",
+        '        ?(Да, "а,б", Нет));',
+    ]
+    sig = P.parse_signature(lines, "Выгрузить")
+    assert [p["default"] for p in sig] == [None, "Истина", "Истина"]
+    bound, _ = P.bind_call(sig, P.call_args_at(lines, 3, "Выгрузить"))
+    assert bound[1].startswith("Б = Истина (пропущен") and bound[2] == "В = Ложь"
+    bound, _ = P.bind_call(sig, P.call_args_at(lines, 4, "Выгрузить"))
+    assert bound[1] == "Б = Ложь" and "не передан" in bound[2]
+    args = P.call_args_at(lines, 5, "Выгрузить")
+    assert len(args) == 2 and args[1].startswith("?(Да")
+
+
+def test_callers_prints_argument_binding(project, capsys):
+    cfg = project / "config-dump"
+    _write(cfg / "CommonModules/Сервис/Ext/Module.bsl",
+           "Процедура Выгрузить(Знач Настройки, Знач Документы = Истина, Знач Справочники = Истина) Экспорт\nКонецПроцедуры\n")
+    _write(cfg / "CommonModules/Задания/Ext/Module.bsl",
+           "Процедура А()\n    Сервис.Выгрузить(Н, ,Ложь);\nКонецПроцедуры\n")
+    P._BSL_FILES_CACHE.clear()
+    out, _ = _run(capsys, "callers", "CommonModules/Сервис/Ext/Module.bsl", "Выгрузить")
+    assert "Документы = Истина (пропущен → значение по умолчанию)" in out and "Справочники = Ложь" in out
+
+
+def test_manager_exports_are_searched_with_qualified_prefix(project, capsys):
+    cfg = project / "config-dump"
+    _write(cfg / "DataProcessors/Обр/Ext/ManagerModule.bsl", "Функция Данные(Знач П) Экспорт\nКонецФункции\n")
+    _write(cfg / "DataProcessors/Обр/Forms/Ф/Ext/Form/Module.bsl",
+           "Функция Данные()\nКонецФункции\nПроцедура Б()\n    Т = Данные();\nКонецПроцедуры\n")
+    _write(cfg / "CommonModules/Вызов/Ext/Module.bsl", "Процедура В()\n    Т = Обработки.Обр.Данные(1);\nКонецПроцедуры\n")
+    P._BSL_FILES_CACHE.clear()
+    out, _ = _run(capsys, "callers", "DataProcessors/Обр/Ext/ManagerModule.bsl", "Данные")
+    assert "CommonModules/Вызов/Ext/Module.bsl:2" in out
+    assert "Forms/Ф/Ext/Form/Module.bsl" not in out, "одноимённая локальная процедура формы — не вызов менеджера"
+
+
+def test_lint_plan_ignores_marker_mentions_in_text(project, capsys):
+    plan = GOOD_PLAN + (
+        "\n## Саморевизия QA-аудитора\n"
+        "Маркеры `<!-- SECTION_N -->` и `<!-- AUDIT_SECTION -->` удалены; в конце стоит `<!-- END_OF_REPORT -->`.\n\n"
+        "<!-- END_OF_REPORT -->\n"
+    )
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "остались маркеры" not in out and "встречается" not in out and "не удалён" not in out, out
+
+
+def test_lint_plan_flags_standalone_markers(project, capsys):
+    plan = GOOD_PLAN + "\n<!-- SECTION_3 -->\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "остались маркеры" in out
+
+
+def test_lint_plan_warns_when_traceability_matrix_is_missing(project, capsys):
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "1.4" in out
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN.replace("# 2. Подготовка", "## 1.4 Матрица трассировки требований ТЗ\nТекст.\n\n# 2. Подготовка"), encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "нет подраздела 1.4" not in out
+
+
+def test_bundle_out_writes_utf8_file_and_reports_size(project, capsys):
+    out, code = _run(capsys, "bundle", "--out", "context.md")
+    assert code == 0 and "Записано: context.md" in out and "тыс. токенов" in out
+    raw = (project / "context.md").read_bytes()
+    assert raw[:2] not in (b"\xff\xfe", b"\xfe\xff"), "файл должен быть UTF-8, не UTF-16"
+    assert "# МОДУЛЬ `Documents/Док/Forms/Ф/Ext/Form/Module.bsl`" in raw.decode("utf-8")
+
+
+def test_form_elements_include_decorations_even_without_title(project):
+    cfg = project / "config-dump"
+    xml = cfg / "Documents/Док/Forms/Ф/Ext/Form.xml"
+    xml.write_text(xml.read_text(encoding="utf-8").replace(
+        "</ChildItems>",
+        '<LabelDecoration name="ДекорацияАвтор"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Автор:</v8:content></v8:item></Title></LabelDecoration>'
+        '<LabelDecoration name="ДекорацияОтклонениеРуб"/>'
+        '<UsualGroup name="ГруппаБезЗаголовка"/></ChildItems>'), encoding="utf-8")
+    meta = P.parse_object_metadata("Documents/Док/Forms/Ф/Ext/Form/Module.bsl", cfg)
+    joined = "\n".join(meta["form_elements_all"])
+    assert "LabelDecoration: «Автор:»" in joined
+    assert "ДекорацияОтклонениеРуб" in joined, "декорация без заголовка должна перечисляться по имени"
+    assert "ГруппаБезЗаголовка" not in joined, "группы без заголовка по-прежнему не засоряют список"
+
+
+# ------------------------------------------------------------------ таблицы без внешних вертикальных черт (GFM)
+
+PIPELESS_PLAN = """# 1. Сводка
+
+## 1.1 Резюме
+Текст.
+
+## 1.2 Дефекты
+
+ID | Модуль / объект | Суть проблемы и доказательство | Где в ТЗ | Статус
+--- | --- | --- | --- | ---
+Д1 | Модуль | Проблема в `ВыгрузитьДвижения` | ТЗ №1 | Подтверждено кодом
+Д2 | Модуль | Другая проблема | ТЗ №2 | Гипотеза — проверить на стенде
+
+## 1.3 Трассировка
+Текст.
+
+## 1.4 Матрица трассировки требований ТЗ
+Текст.
+
+# 2. Подготовка
+# 3. Чек-лист
+
+ID | Сценарий | Ожидаемый результат
+--- | --- | ---
+1 | Запись (Д1) | Запись выполняется (Д2)
+
+# 4. Регрессия
+# 5. Негативные
+"""
+
+
+def test_lint_plan_recognises_pipeless_tables_and_defect_ids(project, capsys):
+    (project / "TEST_PLAN.md").write_text(PIPELESS_PLAN, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 0, out
+    assert "ссылка на дефект" not in out and "нет колонки «Статус»" not in out
+
+
+def test_lint_plan_checks_pipeless_table_structure(project, capsys):
+    bad = PIPELESS_PLAN.replace("Д2 | Модуль | Другая проблема | ТЗ №2 | Гипотеза — проверить на стенде",
+                                "Д2 | Модуль | Другая проблема | ТЗ №2")
+    (project / "TEST_PLAN.md").write_text(bad, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "4 столбцов, в шапке 5" in out
+    bad = PIPELESS_PLAN.replace("Д1 | Модуль | Проблема в `ВыгрузитьДвижения` | ТЗ №1 | Подтверждено кодом\n",
+                                "Д1 | Модуль | Проблема в `ВыгрузитьДвижения` | ТЗ №1 | Подтверждено кодом\n\n")
+    (project / "TEST_PLAN.md").write_text(bad, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "пустая строка внутри таблицы" in out
+
+
+def test_lint_plan_explains_text_copied_without_markup(project, capsys):
+    (project / "TEST_PLAN.md").write_text("\n".join(f"Строка плана {i} без разметки" for i in range(40)), encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "нет разметки Markdown" in out and "нет обязательного заголовка" not in out
+
+
+def test_lint_plan_flags_foreign_script_characters(project, capsys):
+    (project / "TEST_PLAN.md").write_text(GOOD_PLAN + "\nСлово 回 в тексте.\n", encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "чужой письменности" in out
+
+
+# ------------------------------------------------------------------ паспорт объекта, схема компоновки, макеты
+
+def test_passport_register_shows_properties_and_resource_sign(project, capsys):
+    out, code = _run(capsys, "passport", "РегистрСведений.ПланКонтр")
+    assert code == 0
+    assert "InformationRegisterPeriodicity = Month" in out and "WriteMode = RecorderSubordinate" in out
+    assert "EnableTotalsSliceLast = true" in out
+    assert "`Контрагент` (CatalogRef.Контрагенты; Indexing=Index)" in out
+    assert "`Сумма` (xs:decimal 15.2, знак: Nonnegative)" in out
+
+
+def test_passport_report_includes_dcs_query_links_and_groupings(project, capsys):
+    out, code = _run(capsys, "passport", "Отчет.ПланФакт")
+    assert code == 0
+    assert "`ОсновнаяСхемаКомпоновкиДанных`: схема компоновки данных" in out
+    assert "РегистрСведений.ПланКонтр КАК План" in out and "`Контрагент` «Клиент»" in out
+    assert "`План`.Контрагент = `Факт`.Контрагент" in out
+    assert "`ПроцентВыполнения` = Факт / План * 100" in out and "`План`: Сумма(План)" in out
+    assert "`НачалоПериода` «Начало периода»" in out
+    assert "Группировка, уровень 1: Отдел" in out and "Группировка, уровень 2: Контрагент" in out
+    assert "Выводимые поля: Контрагент" in out
+
+
+def test_passport_lists_spreadsheet_template_areas_and_commands(project, capsys):
+    out, _ = _run(capsys, "passport", "Reports/ПланФакт")
+    assert "`Печать`: табличный макет, именованные области: Шапка, Строка" in out
+    assert "Команды: `Открыть`" in out
+
+
+def test_passport_unknown_object_is_error(project, capsys):
+    out, code = _run(capsys, "passport", "Отчет.НетТакого")
+    assert code == 1 and "не найден" in out
+
+
+def test_bundle_contains_passports_and_report_schema(project, capsys):
+    out, _ = _run(capsys, "bundle")
+    assert "ПАСПОРТА НОВЫХ ОБЪЕКТОВ" in out
+    assert "## Паспорт объекта `РегистрСведений.ПланКонтр`" in out
+    assert "## Схема компоновки данных `Отчет.ПланФакт`" in out and "РегистрСведений.ПланКонтр КАК План" in out
+
+
+def test_summary_points_to_passport_for_reports_without_code(project, capsys):
+    out, _ = _run(capsys, "summary")
+    assert "Объекты без кода" in out and "passport Отчет.ПланФакт" in out
