@@ -432,6 +432,7 @@ def parse_diff(
     pending_meta_node: str | None = None
     pending_meta_indent: int = -1
     pending_meta_details: list[str] = []
+    pending_meta_ctx: str = ""
     pending_range: tuple[str, int, int] | None = None
     pending_range_lines: list[str] = []
 
@@ -457,12 +458,12 @@ def parse_diff(
         pending_range_lines = []
 
     def flush_meta() -> None:
-        nonlocal pending_meta_node, pending_meta_indent, pending_meta_details
+        nonlocal pending_meta_node, pending_meta_indent, pending_meta_details, pending_meta_ctx
         if pending_meta_node:
             if pending_meta_node.startswith("Роль."):
                 short_details = [
                     d for d in pending_meta_details
-                    if any(k in d for k in ("Интерактивное удаление", "История данных", "-->", "<--"))
+                    if d.startswith(("добавлено", "удалено")) or any(k in d for k in ("Интерактивное удаление", "История данных"))
                 ]
                 summary = " | ".join(short_details[:6])
                 if len(short_details) > 6:
@@ -471,12 +472,22 @@ def parse_diff(
                     f"Изменена роль `{pending_meta_node}`" + (f": {summary}" if summary else "")
                 )
             elif pending_meta_details:
-                meta_changes.append(f"`{pending_meta_node}`: " + " | ".join(pending_meta_details))
+                where = f" ({pending_meta_ctx})" if pending_meta_ctx else ""
+                meta_changes.append(f"Изменён `{pending_meta_node}`{where}: " + " | ".join(pending_meta_details))
             else:
                 meta_changes.append(f"`{pending_meta_node}`")
         pending_meta_node = None
         pending_meta_indent = -1
         pending_meta_details = []
+        pending_meta_ctx = ""
+
+    def _crumbs_below(indent_floor: int, exclude: str) -> str:
+        names = [lbl for ind, lbl in stack if ind > indent_floor and lbl != exclude]
+        return " → ".join(names)
+
+    def _nearest(prefixes: tuple[str, ...], skip_last: bool = True) -> str:
+        items = stack[:-1] if skip_last else stack
+        return next((lbl for _, lbl in reversed(items) if lbl.startswith(prefixes)), "")
 
     new_object_prefixes: list[str] = []   # «Справочник.X.» — потомки не перечисляем по одному
     fallback_seen: set[str] = set()
@@ -547,13 +558,22 @@ def parse_diff(
 
             if pending_meta_node and indent > pending_meta_indent:
                 if marker in ("-->", "<--"):
-                    pending_meta_details.append(f"{marker} {label}")
+                    word = "добавлено" if marker == "<--" else "удалено"
+                    where = _crumbs_below(pending_meta_indent, label)
+                    pending_meta_details.append(f"{word}: {label}" + (f" ({where})" if where else ""))
                 elif marker == "***":
                     pending_meta_details.append(f"[{label}]")
                 continue
 
             if marker in ("<--", "-->"):
                 if DERIVED_TYPE_RE.match(label):
+                    continue
+                # Состав подсистемы / общего реквизита / критерия отбора: это ссылка на объект, а не его создание.
+                if any(lbl == "Состав" for _, lbl in stack[:-1]):
+                    owner = next((lbl for _, lbl in reversed(stack[:-1]) if "." in lbl and not lbl.startswith("Конфигурация.")), "")
+                    kind = "Состав подсистемы" if owner.startswith("Подсистема.") else "Состав"
+                    verb = "добавлено" if marker == "<--" else "удалено"
+                    meta_changes.append(f"{kind} `{owner}`: {verb} `{label}`")
                     continue
                 action_word = "Добавлен" if marker == "<--" else "Удалён"
                 parts_lbl = label.split(".")
@@ -597,12 +617,21 @@ def parse_diff(
                 ):
                     pending_meta_node = label
                     pending_meta_indent = indent
+                    pending_meta_ctx = ""
+                    if label.startswith("Реквизит - "):
+                        pending_meta_ctx = " → ".join(
+                            lbl for _, lbl in stack[:-1] if not lbl.startswith("Конфигурация."))
+                elif label.startswith("Группа команд") and any(lbl == "Порядок команд" for _, lbl in stack[:-1]):
+                    subsys = _nearest(("Подсистема.",))
+                    group = label.split(" - ", 1)[-1]
+                    meta_changes.append(f"Командный интерфейс подсистемы `{subsys or '?'}`: изменён порядок команд в группе «{group}»")
             continue
 
         if pending_meta_node:
             m_val = meta_diff_val_re.match(line)
             if m_val:
-                pending_meta_details.append(f"{m_val.group(1)} {m_val.group(2).strip()}")
+                word = "добавлено" if m_val.group(1) == "<--" else "удалено"
+                pending_meta_details.append(f"{word}: {m_val.group(2).strip()}")
                 continue
 
         if current_bsl and not in_help:
@@ -1279,6 +1308,23 @@ def _title_ru(elem: ET.Element, tag: str = "title") -> str:
     return (node.text or "").strip()
 
 
+def _filter_lines(node: ET.Element | None) -> list[str]:
+    """Условия отбора СКД: `Поле Сравнение Значение` (вложенные группы раскрываются)."""
+    if node is None:
+        return []
+    out: list[str] = []
+    for it in node.iter():
+        if _local(it.tag) != "item" or _kid(it, "left") is None:
+            continue
+        left = _kid(it, "left")
+        right = _kid(it, "right")
+        rtxt = (right.text or "").strip() if right is not None else ""
+        use = _child_text(it, "use")
+        out.append(f"{(left.text or '').strip()} {_child_text(it, 'comparisonType')} {rtxt}".strip()
+                   + (" [отключено]" if use == "false" else ""))
+    return out
+
+
 def parse_dcs(xml_path: Path) -> dict | None:
     """Схема компоновки данных (Template.xml отчёта): наборы с запросами, связи, вычисляемые поля, итоги, параметры, варианты."""
     try:
@@ -1338,12 +1384,45 @@ def parse_dcs(xml_path: Path) -> dict | None:
             sel = _kid(settings, "selection")
             if sel is not None:
                 selected = [x for x in (_child_text(i, "field") for i in _kids(sel, "item")) if x]
+        order, filters, data_params, appearance = [], [], [], []
+        if settings is not None:
+            od = _kid(settings, "order")
+            if od is not None:
+                for it in _kids(od, "item"):
+                    f = _child_text(it, "field")
+                    order.append(f"{f or '(авто)'} ({_child_text(it, 'orderType') or 'Asc'})")
+            filters = _filter_lines(_kid(settings, "filter"))
+            dp = _kid(settings, "dataParameters")
+            if dp is not None:
+                for it in _kids(dp, "item"):
+                    val = _kid(it, "value")
+                    vtxt = (val.text or "").strip() if val is not None else ""
+                    nil = val is not None and any(k.endswith("}nil") and v == "true" for k, v in val.attrib.items())
+                    use = _child_text(it, "use")
+                    data_params.append(f"{_child_text(it, 'parameter')} = {vtxt if vtxt and not nil else '(не задано)'}"
+                                       + (" [не используется]" if use == "false" else "")
+                                       + (" [доступно пользователю]" if _child_text(it, "userSettingID") else ""))
+            ca = _kid(settings, "conditionalAppearance")
+            if ca is not None:
+                for it in _kids(ca, "item"):
+                    sel = _kid(it, "selection")
+                    fields = [_child_text(x, "field") for x in _kids(sel, "item")] if sel is not None else []
+                    conds = _filter_lines(_kid(it, "filter"))
+                    ap = _kid(it, "appearance")
+                    params = []
+                    if ap is not None:
+                        for x in _kids(ap, "item"):
+                            v = _kid(x, "value")
+                            params.append(f"{_child_text(x, 'parameter')} = {(v.text or '').strip() if v is not None else ''}")
+                    appearance.append(f"поля: {', '.join(f for f in fields if f) or 'все'}; условие: {'; '.join(conds) or 'без условия'}; "
+                                      f"оформление: {', '.join(params) or '—'}")
         out["variants"].append({"name": _child_text(sv, "name"), "title": _title_ru(sv, "presentation"),
-                                "groupings": groupings, "selected": selected})
+                                "groupings": groupings, "selected": selected, "order": order, "filters": filters,
+                                "data_parameters": data_params, "appearance": appearance})
     return out
 
 
-def format_dcs(d: dict, max_query_lines: int = 160) -> list[str]:
+def format_dcs(d: dict, max_query_lines: int = 1500) -> list[str]:
     lines: list[str] = []
     for ds in d["datasets"]:
         lines.append(f"### Набор данных `{ds['name']}` ({ds['type'] or 'тип не указан'})")
@@ -1376,6 +1455,13 @@ def format_dcs(d: dict, max_query_lines: int = 160) -> list[str]:
             if v["selected"]:
                 lines.append(f"  - Выводимые поля: {', '.join(v['selected'][:40])}")
             lines.extend(f"  - Группировка, {g}" for g in v["groupings"])
+            lines.append("  - Сортировка: " + (", ".join(v["order"]) if v["order"] else "не задана"))
+            if v["filters"]:
+                lines.append("  - Отбор: " + "; ".join(v["filters"]))
+            if v["data_parameters"]:
+                lines.append("  - Значения параметров в варианте: " + "; ".join(v["data_parameters"]))
+            lines.append("  - Условное оформление: " + ("" if v["appearance"] else "не задано"))
+            lines.extend(f"    - {a}" for a in v["appearance"])
     return lines
 
 
@@ -1492,7 +1578,15 @@ def object_passport(ru_type: str, name: str, config_dir: Path) -> dict | None:
             continue
         areas = parse_spreadsheet_areas(txml)
         tmpl_info.append(f"`{tname}`: табличный макет" + (f", именованные области: {', '.join(areas)}" if areas else ""))
-    return {"kind": ru_type, "name": name, "xml": xml, "scalars": scalars, "lists": lists, "sections": sections,
+    help_info = ""
+    if ru_type in ("Отчет", "Обработка"):
+        hp = obj_dir / "Ext" / "Help" / "ru.html"
+        if hp.exists():
+            txt = " ".join(re.sub(r"<[^>]+>", " ", read_text_auto(hp, cache=False)).split())
+            help_info = f"есть ({len(txt)} символов): «{txt[:700]}{'…' if len(txt) > 700 else ''}»"
+        else:
+            help_info = "файл справки `Ext/Help/ru.html` в выгрузке не найден"
+    return {"kind": ru_type, "name": name, "xml": xml, "scalars": scalars, "lists": lists, "sections": sections, "help": help_info,
             "templates": tmpl_info, "dcs_templates": [t for t in templates if (obj_dir / "Templates" / t / "Ext" / "Template.xml").exists()
                                                        and parse_dcs(obj_dir / "Templates" / t / "Ext" / "Template.xml") is not None]}
 
@@ -1509,4 +1603,31 @@ def format_passport(p: dict, max_scalars: int = 60) -> list[str]:
         lines.append(f"{title}: " + ("; ".join(items) if title != "Табличные части" else " | ".join(items)))
     if p["templates"]:
         lines.append("Макеты: " + "; ".join(p["templates"]))
+    if p.get("help"):
+        lines.append("Справка: " + p["help"])
+    return lines
+
+
+def role_rights(name: str, config_dir: Path) -> list[tuple[str, list[str]]] | None:
+    """Права роли из Roles/<Имя>/Ext/Rights.xml: [(объект, [включённые права])]. None — файл не найден."""
+    xml = config_dir / "Roles" / name / "Ext" / "Rights.xml"
+    if not xml.exists():
+        return None
+    try:
+        root = ET.parse(xml).getroot()
+    except ET.ParseError:
+        return None
+    out = []
+    for obj in _kids(root, "object"):
+        rights = [_child_text(r, "name") for r in _kids(obj, "right") if _child_text(r, "value") == "true"]
+        if rights:
+            out.append((_child_text(obj, "name"), rights))
+    return out
+
+
+def format_role_rights(name: str, rights: list[tuple[str, list[str]]], limit: int = 60) -> list[str]:
+    lines = [f"## Права роли `Роль.{name}` (включённые; объектов: {len(rights)})"]
+    lines.extend(f"- `{obj}`: {', '.join(r)}" for obj, r in rights[:limit])
+    if len(rights) > limit:
+        lines.append(f"- ... [показано {limit} из {len(rights)} объектов]")
     return lines

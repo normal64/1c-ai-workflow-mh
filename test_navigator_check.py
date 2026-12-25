@@ -153,3 +153,10 @@ def test_markdown_less_text_and_foreign_script_are_errors(tmp_path):
     assert any("нет разметки Markdown" in e for e in errors)
     errors, _, _ = _run(tmp_path, _doc([GOOD_ROW.replace("файл в каталоге", "файл 回 каталог")]))
     assert any("чужой письменности" in e for e in errors)
+
+
+def test_technical_mixed_script_names_are_allowed(tmp_path):
+    row = GOOD_ROW.replace("файл в каталоге", "в запросе ЕСТЬNULL и HTTPСоединение, но не Cadaждый")
+    errors, _, _ = _run(tmp_path, _doc([row]))
+    assert any("Cadaждый" in e for e in errors)
+    assert not any("ЕСТЬNULL" in e or "HTTPСоединение" in e for e in errors)

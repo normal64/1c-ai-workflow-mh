@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import difflib
 import io
 import re
 import sys
@@ -24,6 +25,7 @@ from parser_1c import (
     find_reverse_dependencies,
     format_dcs,
     format_passport,
+    format_role_rights,
     list_procedures,
     object_passport,
     parse_dcs,
@@ -31,6 +33,7 @@ from parser_1c import (
     parse_object_metadata,
     parse_signature,
     read_text_auto,
+    role_rights,
     split_lines,
 )
 
@@ -39,6 +42,8 @@ DIFF_TXT = BASE_DIR / "input" / "diff.txt"
 DIFF_GIT = BASE_DIR / "input" / "config.diff"
 TZ_MD = BASE_DIR / "input" / "tz.md"
 PLAN_MD = BASE_DIR / "TEST_PLAN.md"
+CLARIFICATIONS_MD = BASE_DIR / "input" / "clarifications.md"
+CONTEXT_MD = BASE_DIR / "context.md"
 
 NEW_MODULE_PREFIXES = ("МодульВнеПроцедур", "НовыйМодуль")
 DEFAULT_MAX_CODE_LINES = 400
@@ -603,6 +608,20 @@ def _scan_tables(lines: list[str]) -> tuple[list[tuple[int, int]], list[str]]:
     return proper, problems
 
 
+_LATIN_OK = {
+    "NULL", "HTTP", "HTTPS", "COM", "XML", "XDTO", "JSON", "WS", "WEB", "FTP", "SMTP", "POP3", "IMAP", "URL", "URI", "GUID",
+    "UUID", "SQL", "ZIP", "DOM", "SAX", "XSLT", "XPATH", "SOAP", "TCP", "IP", "ID", "UI", "API", "ODBC", "OLE", "ODATA", "SSL",
+    "TLS", "PDF", "HTML", "CSV", "XLSX", "XLS", "MXL", "DCS",
+}
+_EN_OK = {"xlsx", "xls", "csv", "pdf", "html", "xml", "json", "http", "https", "ftp", "url", "sql", "mxl", "bsl", "txt", "md",
+          "exe", "zip", "ini", "dcs", "ole", "com", "api", "gui", "null", "true", "false"}
+
+
+def _latin_parts_ok(word: str) -> bool:
+    """Смесь алфавитов легальна в технических именах 1С: ЕСТЬNULL, HTTPСоединение, COMОбъект, ЧтениеJSON, ФабрикаXDTO."""
+    return all(p.upper() in _LATIN_OK for p in re.findall(r"[A-Za-z]+", word))
+
+
 def _split_cells(row: str) -> list[str]:
     body = row.strip()
     if body.startswith("|"):
@@ -638,11 +657,16 @@ def _plan_corpus() -> tuple[str, set[str]]:
     try:
         diff_file = _get_diff_file()
         chunks.append(read_text_auto(diff_file))
-        diff_data, _, deleted = parse_diff(diff_file, CONFIG_DIR)
+        diff_data, corpus_meta, deleted = parse_diff(diff_file, CONFIG_DIR)
+        for ru, nm in _new_objects(corpus_meta):
+            chunks.extend(_passport_lines(ru, nm))
     except SystemExit:
         diff_data, deleted = {}, {}
     if TZ_MD.exists():
         chunks.append(read_text_auto(TZ_MD))
+    for extra in (CONTEXT_MD, CLARIFICATIONS_MD):
+        if extra.exists():
+            chunks.append(read_text_auto(extra))
     proc_names: set[str] = set()
     for rel in list(diff_data) + list(deleted):
         p = CONFIG_DIR / rel
@@ -711,6 +735,7 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
 
     # --- повреждённый текст (смесь алфавитов, диакритика, чужие письменности)
     in_fence = False
+    english_hits: dict[str, int] = {}
     for n, ln in enumerate(lines, start=1):
         if ln.strip().startswith("```"):
             in_fence = not in_fence
@@ -718,14 +743,21 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
         if in_fence:
             continue
         for w in _WORD_RE.findall(ln):
-            if _CYR.search(w) and _LAT.search(w):
+            if _CYR.search(w) and _LAT.search(w) and not _latin_parts_ok(w):
                 errors.append(f"стр. {n}: слово `{w}` смешивает кириллицу и латиницу (повреждённый идентификатор или опечатка)")
             elif _ACCENT_LAT.fullmatch(w):
                 errors.append(f"стр. {n}: слово `{w}` содержит символы с диакритикой (искажение при генерации)")
+        for en in re.findall(r"(?<![\w.\-/\\])[a-z]{3,}(?![\w.\-/\\])", re.sub(r"`[^`]*`", " ", ln)):
+            if en not in _EN_OK:
+                english_hits.setdefault(en, n)
         for ch in ln:
             if unicodedata.name(ch, "").split(" ")[0] in _BAD_SCRIPTS:
                 errors.append(f"стр. {n}: символ `{ch}` чужой письменности")
                 break
+
+    if english_hits:
+        sample = ", ".join(f"`{w}` (стр. {n})" for w, n in list(english_hits.items())[:8])
+        warns.append(f"английские слова вне кода — возможна утечка языка модели: {sample}")
 
     # --- таблица дефектов должна различать подтверждённое и гипотезы
     for (s, e) in proper:
@@ -734,9 +766,25 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
 
     # --- идентификаторы и ссылки на дефекты
     corpus, changed_procs = _plan_corpus()
-    defined = {d.replace("-", "") for d in re.findall(r"^\|?\s*(Д-?\d+)\s*\|", text, re.MULTILINE)}
+    defect_tables = [(s, e) for (s, e) in proper if "Суть проблемы" in lines[s]]
+    id_re = re.compile(r"^Д-?(\d+)$")
+    if defect_tables:
+        defined = {f"Д{id_re.match(_split_cells(lines[k])[0]).group(1)}" for (s, e) in defect_tables
+                   for k in range(s + 2, e) if id_re.match(_split_cells(lines[k])[0])}
+        collide = []
+        for (s, e) in proper:
+            if (s, e) in defect_tables:
+                continue
+            collide += [_split_cells(lines[k])[0] for k in range(s + 2, e) if id_re.match(_split_cells(lines[k])[0])]
+        if collide:
+            warns.append("в других таблицах (не 1.2) есть идентификаторы вида `Д-N`, совпадающие по написанию с ID дефектов: "
+                         + ", ".join(sorted(set(collide))[:10]) + " — переименуйте (например, `РД-N` для документов) во избежание путаницы")
+        collide_nums = {f"Д{id_re.match(c).group(1)}" for c in collide}
+    else:
+        defined = {d.replace("-", "") for d in re.findall(r"^\|?\s*(Д-?\d+)\s*\|", text, re.MULTILINE)}
+        collide_nums = set()
     referenced = set(re.findall(r"\bД-?(\d+)\b", text))
-    for num in sorted({f"Д{x}" for x in referenced} - defined, key=lambda x: int(x[1:])):
+    for num in sorted({f"Д{x}" for x in referenced} - defined - collide_nums, key=lambda x: int(x[1:])):
         warns.append(f"ссылка на дефект {num}, которого нет в таблице 1.2")
     for d in sorted(defined, key=lambda x: int(x[1:])):
         if len(re.findall(rf"\bД-?{d[1:]}\b", text)) < 2:
@@ -807,12 +855,15 @@ def cmd_lint_plan(args: argparse.Namespace) -> None:
 # --------------------------------------------------------------------------- паспорт объекта и схемы компоновки
 
 _NEW_OBJ_RE = re.compile(r"^Новый объект метаданных: `([^.`]+)\.([^`.]+)`$")
-PASSPORT_TYPES = {"Документ", "РегистрСведений", "РегистрНакопления", "РегистрБухгалтерии", "РегистрРасчета", "Справочник",
+PASSPORT_TYPES = {"Роль", "Документ", "РегистрСведений", "РегистрНакопления", "РегистрБухгалтерии", "РегистрРасчета", "Справочник",
                   "Отчет", "Обработка", "ПланВидовХарактеристик", "БизнесПроцесс", "Задача"}
 _FOLDER_TO_RU = {v: k for k, v in META_TYPE_MAP.items()}
 
 
 def _passport_lines(ru_type: str, name: str) -> list[str]:
+    if ru_type == "Роль":
+        rights = role_rights(name, CONFIG_DIR)
+        return format_role_rights(name, rights) if rights is not None else []
     p = object_passport(ru_type, name, CONFIG_DIR)
     if p is None:
         return []
@@ -977,6 +1028,12 @@ def _bundle_body(args: argparse.Namespace) -> None:
     print("# Контекст доработки (собран автоматически)\n")
     print("Приложите отдельно `input/tz.md`. Ниже: сводка изменений, затем по каждому модулю — метаданные, вызывающие, "
           "блок «Было», полный код «Стало», затем тела вызываемых процедур общих модулей.\n")
+    if CLARIFICATIONS_MD.exists() and read_text_auto(CLARIFICATIONS_MD).strip():
+        print("\n---\n# РЕШЕНИЯ И УТОЧНЕНИЯ (приоритетнее ТЗ)\n")
+        print("Решения разработчика и аналитика по этой доработке (файл `input/clarifications.md`). Они имеют приоритет над ТЗ "
+              "при определении ожидаемого результата: отклонение, названное здесь, — согласованное отклонение (не дефект), "
+              "тест-кейсы строятся с его учётом.\n")
+        print(read_text_auto(CLARIFICATIONS_MD).strip() + "\n---\n")
     print(_capture(cmd_summary, argparse.Namespace()))
 
     code_chunks: list[str] = []
@@ -996,10 +1053,10 @@ def _bundle_body(args: argparse.Namespace) -> None:
         code_chunks.append(text)
         print(text)
 
-    passports = _new_objects(bundle_meta)
+    passports = sorted(_new_objects(bundle_meta), key=lambda x: x[0] == "Роль")
     reports = [n for n in _report_names(bundle_meta, modules) if ("Отчет", n) not in passports]
     passports += [("Отчет", n) for n in reports]
-    blocks = [(ru, nm, _passport_lines(ru, nm)) for ru, nm in passports[:10]]
+    blocks = [(ru, nm, _passport_lines(ru, nm)) for ru, nm in passports[:14]]
     blocks = [b for b in blocks if b[2]]
     if blocks:
         print("\n\n---\n# ПАСПОРТА НОВЫХ ОБЪЕКТОВ И СХЕМЫ ОТЧЁТОВ\n")
@@ -1036,6 +1093,133 @@ def _bundle_body(args: argparse.Namespace) -> None:
                     break
             if printed >= 30:
                 break
+
+
+# --------------------------------------------------------------------------- plan-diff
+
+def _norm_cell(s: str) -> str:
+    return re.sub(r"\s+", " ", s.replace("`", "")).strip().lower()
+
+
+def _ratio(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, _norm_cell(a), _norm_cell(b), autojunk=False).ratio()
+
+
+def _plan_tables(path: Path) -> dict:
+    """Записи плана по видам: дефекты, отклонения, вопросы, тест-кейсы (id -> {text, status})."""
+    lines = split_lines(read_text_auto(path))
+    proper, _ = _scan_tables(lines)
+    res: dict = {"defects": {}, "deviations": {}, "questions": {}, "tests": {}, "lines": len(lines)}
+    for (s, e) in proper:
+        header = _split_cells(lines[s])
+        h = " ".join(header)
+        if "Суть проблемы" in h:
+            kind = "defects"
+        elif "Ожидаемый результат" in h:
+            kind = "tests"
+        elif len(header) > 1 and "Отклонение" in header[1]:
+            kind = "deviations"
+        elif len(header) > 1 and "Вопрос" in header[1]:
+            kind = "questions"
+        else:
+            continue
+        st_col = next((i for i, x in enumerate(header) if "Статус" in x), None)
+        for k in range(s + 2, e):
+            cells = _split_cells(lines[k])
+            if len(cells) != len(header) or not cells[0]:
+                continue
+            res[kind][cells[0]] = {"text": " | ".join(cells[1:]),
+                                   "status": cells[st_col] if st_col is not None else ""}
+    return res
+
+
+def _match_records(old: dict, new: dict, thr: float = 0.8):
+    """Сопоставляет записи двух версий: сначала по сходству содержания (пережил ли ID перенумерацию), затем по ID."""
+    pairs: list[tuple[str, str, float]] = []
+    used_o: set[str] = set()
+    used_n: set[str] = set()
+    for i in new:                                   # быстрый путь: тот же ID и близкий текст
+        if i in old:
+            r = _ratio(old[i]["text"], new[i]["text"])
+            if r >= thr:
+                pairs.append((i, i, r))
+                used_o.add(i)
+                used_n.add(i)
+    cands = []
+    for n in new:
+        if n in used_n:
+            continue
+        for o in old:
+            if o not in used_o:
+                r = _ratio(old[o]["text"], new[n]["text"])
+                if r >= thr:
+                    cands.append((r, o, n))
+    for r, o, n in sorted(cands, reverse=True):
+        if o in used_o or n in used_n:
+            continue
+        pairs.append((o, n, r))
+        used_o.add(o)
+        used_n.add(n)
+    for i in new:                                   # тот же ID, другое содержание
+        if i in old and i not in used_n and i not in used_o:
+            pairs.append((i, i, _ratio(old[i]["text"], new[i]["text"])))
+            used_o.add(i)
+            used_n.add(i)
+    return pairs, [i for i in new if i not in used_n], [i for i in old if i not in used_o]
+
+
+def cmd_plan_diff(args: argparse.Namespace) -> None:
+    old_p, new_p = Path(args.old), Path(args.new)
+    for p in (old_p, new_p):
+        if not p.exists():
+            print(f"ERROR: файл не найден: {p}")
+            raise SystemExit(1)
+    old, new = _plan_tables(old_p), _plan_tables(new_p)
+    titles = {"defects": "Дефекты", "deviations": "Согласованные отклонения", "questions": "Вопросы на согласование", "tests": "Тест-кейсы (чек-лист, регресс, негативные)"}
+    print(f"# Сравнение планов: `{old_p.name}` → `{new_p.name}`\n")
+    print(f"Строк: {old['lines']} → {new['lines']}.\n")
+    print("| Раздел | было | стало | без изменений | изменено | перенумеровано | добавлено | удалено |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    details: list[str] = []
+    notes: list[str] = []
+    for kind in ("defects", "deviations", "questions", "tests"):
+        pairs, added, removed = _match_records(old[kind], new[kind])
+        def _st_changed(o: str, n: str) -> bool:
+            return old[kind][o]["status"] != new[kind][n]["status"]
+
+        same = sum(1 for o, n, r in pairs if o == n and r >= 0.98 and not _st_changed(o, n))
+        renum = [(o, n, r) for o, n, r in pairs if o != n]
+        changed = [(o, n, r) for o, n, r in pairs if o == n and (r < 0.98 or _st_changed(o, n))]
+        print(f"| {titles[kind]} | {len(old[kind])} | {len(new[kind])} | {same} | {len(changed)} | {len(renum)} | {len(added)} | {len(removed)} |")
+        if kind != "tests":
+            sub: list[str] = []
+            for o, n, r in renum:
+                st = (f"; статус: «{old[kind][o]['status'][:40]}» → «{new[kind][n]['status'][:40]}»" if _st_changed(o, n) else "")
+                sub.append(f"- `{o}` → `{n}` (сходство {int(r * 100)}%){st}: {new[kind][n]['text'][:110]}")
+            for o, n, r in changed:
+                st = (f"; статус: «{old[kind][o]['status'][:40]}» → «{new[kind][n]['status'][:40]}»" if _st_changed(o, n) else "")
+                sub.append(f"- `{n}` изменён (сходство {int(r * 100)}%){st}: {new[kind][n]['text'][:110]}")
+            sub += [f"- `{i}` **добавлен**: {new[kind][i]['text'][:130]}" for i in added]
+            sub += [f"- `{i}` **удалён**: {old[kind][i]['text'][:130]}" for i in removed]
+            if sub:
+                details.append(f"\n## {titles[kind]}: что изменилось\n" + "\n".join(sub))
+        else:
+            worst = sorted(changed, key=lambda x: x[2])[:12]
+            if changed:
+                details.append("\n## Тест-кейсы: самые изменённые (по возрастанию сходства)\n" + "\n".join(
+                    f"- `{n}`: сходство {int(r * 100)}%" for o, n, r in worst))
+            if added:
+                details.append("\n## Тест-кейсы: добавлены\n" + "\n".join(f"- `{i}`: {new[kind][i]['text'][:120]}" for i in added))
+            if removed:
+                details.append("\n## Тест-кейсы: удалены\n" + "\n".join(f"- `{i}`: {old[kind][i]['text'][:120]}" for i in removed))
+            if old[kind] and (len(changed) + len(renum)) / max(1, len(old[kind])) >= 0.5:
+                notes.append(f"изменено {len(changed) + len(renum)} из {len(old[kind])} тест-кейсов — похоже на полную перегенерацию, а не точечную правку; "
+                             "проверьте выборочно, что неизменные по смыслу кейсы не потеряли детали")
+        if kind == "defects" and renum:
+            notes.append(f"перенумерованы дефекты ({len(renum)}): ссылки `Д-N` в других разделах могли устареть — проверьте матрицу 1.4, тест-кейсы и вопросы")
+    print("".join("\n" + d for d in details))
+    if notes:
+        print("\n## Замечания\n" + "\n".join(f"- {x}" for x in notes))
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1086,6 +1270,11 @@ def main() -> None:
     p_raw.add_argument("--context", type=int, default=35, help="Сколько строк показывать после совпадения")
     p_raw.add_argument("--skip", type=int, default=0, help="Пропустить первые N совпадений (пагинация)")
     p_raw.set_defaults(func=cmd_diff_raw)
+
+    p_pd = sub.add_parser("plan-diff", help="Сравнить две версии плана: дефекты, отклонения, вопросы, тест-кейсы (что изменилось, перенумерация)")
+    p_pd.add_argument("old", help="прежняя версия плана")
+    p_pd.add_argument("new", help="новая версия плана")
+    p_pd.set_defaults(func=cmd_plan_diff)
 
     p_pass = sub.add_parser("passport", help="Свойства, структура, макеты и схема компоновки объекта: `Отчет.Имя`, `Документ.Имя`")
     p_pass.add_argument("object", help="Тип.Имя (Отчет.ПланФакт) или Reports/Имя")

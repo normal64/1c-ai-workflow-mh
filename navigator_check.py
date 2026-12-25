@@ -34,6 +34,18 @@ QUOTED_RE = re.compile(r"«([^»\n]{2,120})»")
 BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 CODE_RE = re.compile(r"\b([ВБ]\d+)\b")
 STOP_PHRASES = {"да", "нет", "все", "любой", "любая"}
+LATIN_OK = {
+    "NULL", "HTTP", "HTTPS", "COM", "XML", "XDTO", "JSON", "WS", "WEB", "FTP", "SMTP", "POP3", "IMAP", "URL", "URI", "GUID",
+    "UUID", "SQL", "ZIP", "DOM", "SAX", "XSLT", "XPATH", "SOAP", "TCP", "IP", "ID", "UI", "API", "ODBC", "OLE", "ODATA", "SSL",
+    "TLS", "PDF", "HTML", "CSV", "XLSX", "XLS", "MXL", "DCS",
+}
+
+
+def latin_parts_ok(word: str) -> bool:
+    """ЕСТЬNULL, HTTPСоединение, COMОбъект, ЧтениеJSON — допустимые имена 1С со смесью алфавитов."""
+    return all(p.upper() in LATIN_OK for p in re.findall(r"[A-Za-z]+", word))
+
+
 BAD_SCRIPTS = ("CJK", "ARABIC", "HEBREW", "GREEK", "DEVANAGARI", "THAI", "HANGUL", "HIRAGANA", "KATAKANA")
 REQUIRED_COLUMNS = ["Пункт ТЗ", "Точка входа", "Услови", "Действие", "Где смотреть"]
 UI_COLUMNS = ("Точка входа", "Действие", "Как открыть")
@@ -224,7 +236,7 @@ def check(plan_path: Path, context_path: Path | None, tz_path: Path | None) -> t
         if in_fence:
             continue
         for w in WORD.findall(ln):
-            if CYR.search(w) and LAT.search(w):
+            if CYR.search(w) and LAT.search(w) and not latin_parts_ok(w):
                 errors.append(f"стр. {n}: слово `{w}` смешивает кириллицу и латиницу (повреждённый идентификатор или опечатка)")
             elif ACCENT.fullmatch(w):
                 errors.append(f"стр. {n}: слово `{w}` содержит символы с диакритикой (искажение при генерации)")

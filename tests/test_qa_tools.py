@@ -153,6 +153,7 @@ def project(tmp_path, monkeypatch):
     _write(cfg / "Reports/ПланФакт.xml", f"""<MetaDataObject {ns}><Report uuid="4"><Properties><Name>ПланФакт</Name></Properties><ChildObjects>
 <Template>ОсновнаяСхемаКомпоновкиДанных</Template><Template>Печать</Template><Command uuid="5"><Properties><Name>Открыть</Name></Properties></Command></ChildObjects></Report></MetaDataObject>""")
     _write(cfg / "Reports/ПланФакт/Templates/ОсновнаяСхемаКомпоновкиДанных/Ext/Template.xml", """<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"
+ xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema"
  xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <dataSource><name>ИсточникДанных1</name></dataSource>
 <dataSet xsi:type="DataSetQuery"><name>План</name>
@@ -170,11 +171,21 @@ def project(tmp_path, monkeypatch):
 <settingsVariant><dcsset:name>Основной</dcsset:name>
 <dcsset:presentation xsi:type="v8:LocalStringType"><v8:item><v8:lang>ru</v8:lang><v8:content>Основной вариант</v8:content></v8:item></dcsset:presentation>
 <dcsset:settings><dcsset:selection><dcsset:item xsi:type="dcsset:SelectedItemField"><dcsset:field>Контрагент</dcsset:field></dcsset:item></dcsset:selection>
+<dcsset:filter><dcsset:item xsi:type="dcsset:FilterItemComparison"><dcsset:left xsi:type="dcscor:Field">Отдел</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type="xs:string">Продажи</dcsset:right></dcsset:item></dcsset:filter>
+<dcsset:dataParameters><dcscor:item xsi:type="dcsset:SettingsParameterValue"><dcscor:use>false</dcscor:use><dcscor:parameter>НачалоПериода</dcscor:parameter><dcscor:value xsi:nil="true"/><dcsset:userSettingID>abc</dcsset:userSettingID></dcscor:item></dcsset:dataParameters>
+<dcsset:order><dcsset:item xsi:type="dcsset:OrderItemField"><dcsset:field>Контрагент</dcsset:field><dcsset:orderType>Desc</dcsset:orderType></dcsset:item></dcsset:order>
+<dcsset:conditionalAppearance><dcsset:item><dcsset:selection><dcsset:item><dcsset:field>План</dcsset:field></dcsset:item></dcsset:selection><dcsset:filter><dcsset:item xsi:type="dcsset:FilterItemComparison"><dcsset:left xsi:type="dcscor:Field">ПроцентВыполнения</dcsset:left><dcsset:comparisonType>Less</dcsset:comparisonType><dcsset:right xsi:type="xs:decimal">100</dcsset:right></dcsset:item></dcsset:filter><dcsset:appearance><dcscor:item xsi:type="dcsset:SettingsParameterValue"><dcscor:parameter>BackColor</dcscor:parameter><dcscor:value>#FF0000</dcscor:value></dcscor:item></dcsset:appearance></dcsset:item></dcsset:conditionalAppearance>
 <dcsset:item xsi:type="dcsset:StructureItemGroup"><dcsset:groupItems><dcsset:item xsi:type="dcsset:GroupItemField"><dcsset:field>Отдел</dcsset:field></dcsset:item></dcsset:groupItems>
 <dcsset:item xsi:type="dcsset:StructureItemGroup"><dcsset:groupItems><dcsset:item xsi:type="dcsset:GroupItemField"><dcsset:field>Контрагент</dcsset:field></dcsset:item></dcsset:groupItems></dcsset:item>
 </dcsset:item></dcsset:settings></settingsVariant></DataCompositionSchema>""")
     _write(cfg / "Reports/ПланФакт/Templates/Печать/Ext/Template.xml", """<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <namedItem xsi:type="NamedItemCells"><name>Шапка</name></namedItem><namedItem xsi:type="NamedItemCells"><name>Строка</name></namedItem></document>""")
+
+    _write(cfg / "Reports/ПланФакт/Ext/Help/ru.html", "<html><body><h1>План-факт</h1><p>Отчёт показывает выполнение плана по клиентам.</p></body></html>")
+    _write(cfg / "Roles/Р_Просмотр_А/Ext/Rights.xml", """<Rights xmlns="http://v8.1c.ru/8.2/roles"><setForNewObjects>false</setForNewObjects>
+<object><name>Report.ПланФакт</name><right><name>Use</name><value>true</value></right><right><name>View</name><value>true</value></right></object>
+<object><name>InformationRegister.ПланКонтр</name><right><name>Read</name><value>true</value></right><right><name>Update</name><value>false</value></right></object>
+<object><name>Catalog.Скрытый</name><right><name>Read</name><value>false</value></right></object></Rights>""")
 
     monkeypatch.setattr(Q, "BASE_DIR", tmp_path)
     monkeypatch.setattr(Q, "CONFIG_DIR", cfg)
@@ -182,6 +193,8 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(Q, "DIFF_GIT", inp / "config.diff")
     monkeypatch.setattr(Q, "TZ_MD", inp / "tz.md")
     monkeypatch.setattr(Q, "PLAN_MD", tmp_path / "TEST_PLAN.md")
+    monkeypatch.setattr(Q, "CONTEXT_MD", tmp_path / "context.md")
+    monkeypatch.setattr(Q, "CLARIFICATIONS_MD", inp / "clarifications.md")
     P._LINES_CACHE.clear()
     P._TEXT_CACHE.clear()
     P._BSL_FILES_CACHE.clear()
@@ -641,3 +654,146 @@ def test_bundle_contains_passports_and_report_schema(project, capsys):
 def test_summary_points_to_passport_for_reports_without_code(project, capsys):
     out, _ = _run(capsys, "summary")
     assert "Объекты без кода" in out and "passport Отчет.ПланФакт" in out
+
+
+# ------------------------------------------------------------------ версия 4: схема, справка, права ролей, решения, plan-diff
+
+def test_dcs_variant_shows_order_filter_parameters_and_conditional_appearance(project, capsys):
+    out, _ = _run(capsys, "passport", "Отчет.ПланФакт")
+    assert "Сортировка: Контрагент (Desc)" in out
+    assert "Отбор: Отдел Equal Продажи" in out
+    assert "Значения параметров в варианте: НачалоПериода = (не задано) [не используется] [доступно пользователю]" in out
+    assert "поля: План; условие: ПроцентВыполнения Less 100; оформление: BackColor = #FF0000" in out
+
+
+def test_dcs_query_is_not_truncated_at_160_lines(tmp_path):
+    body = "\n".join(f"    Поле{i} КАК П{i}," for i in range(300))
+    d = {"datasets": [{"name": "Н", "type": "DataSetQuery", "query": "ВЫБРАТЬ\n" + body, "fields": []}], "links": [],
+         "calculated": [], "totals": [], "parameters": [], "variants": []}
+    out = "\n".join(P.format_dcs(d))
+    assert "Поле299 КАК П299" in out and "запрос усечён" not in out
+
+
+def test_passport_shows_report_help_text(project, capsys):
+    out, _ = _run(capsys, "passport", "Отчет.ПланФакт")
+    assert "Справка: есть" in out and "Отчёт показывает выполнение плана по клиентам" in out
+    (project / "config-dump/Reports/ПланФакт/Ext/Help/ru.html").unlink()
+    out, _ = _run(capsys, "passport", "Отчет.ПланФакт")
+    assert "файл справки `Ext/Help/ru.html` в выгрузке не найден" in out
+
+
+def test_bundle_lists_enabled_role_rights_only(project, capsys):
+    out, _ = _run(capsys, "bundle")
+    assert "## Права роли `Роль.Р_Просмотр_А`" in out
+    assert "- `Report.ПланФакт`: Use, View" in out and "- `InformationRegister.ПланКонтр`: Read" in out
+    assert "Update" not in out and "Catalog.Скрытый" not in out, "выключенные права не показываются"
+
+
+def test_bundle_puts_clarifications_before_summary(project, capsys):
+    (project / "input" / "clarifications.md").write_text("Автозаполнение параметра «Куратор» не реализуется (решение разработчика).", encoding="utf-8")
+    out, _ = _run(capsys, "bundle")
+    assert "# РЕШЕНИЯ И УТОЧНЕНИЯ (приоритетнее ТЗ)" in out and "не реализуется (решение разработчика)" in out
+    assert out.index("РЕШЕНИЯ И УТОЧНЕНИЯ") < out.index("# Сводка изменений")
+
+
+COMPOSITION_DIFF = "\n".join([
+    "\t- ***Конфигурация.Тест",
+    "\t\t- ***Подсистема.Закупки",
+    "\t\t\t- ***Командный интерфейс",
+    "\t\t\t\t- ***Порядок команд",
+    "\t\t\t\t\t- ***Группа команд - Отчеты",
+    "\t\t\t- ***Состав",
+    "\t\t\t\t- ***Отчеты",
+    "\t\t\t\t\t- <--Отчет.Новый",
+    "\t\t\t\t- ***Справочники",
+    "\t\t\t\t\t- <--Справочник.Существующий",
+    "\t\t- ***Роль.Снабженец",
+    "\t\t\t- ***Объекты",
+    "\t\t\t\t- ***Тест",
+    "\t\t\t\t\t- ***Отчеты",
+    "\t\t\t\t\t\t- <--Объект - Новый",
+    "\t\t- ***ОбщаяФорма.ФормаКонстант",
+    "\t\t\t- ***Реквизиты",
+    "\t\t\t\t- ***Реквизит - НаборКонстант",
+    "\t\t\t\t\t- ***Использовать всегда",
+    "\t\t\t\t\t\t- -->НаборКонстант.Параметр",
+    "\t\t- <--Отчет.Новый",
+    "",
+])
+
+
+def test_parse_diff_reports_composition_role_wording_and_form_attribute_parent(tmp_path):
+    diff = tmp_path / "d.txt"
+    diff.write_text(COMPOSITION_DIFF, encoding="utf-8")
+    _, meta, _ = P.parse_diff(diff, tmp_path / "config-dump")
+    joined = "\n".join(meta)
+    assert "Состав подсистемы `Подсистема.Закупки`: добавлено `Отчет.Новый`" in joined
+    assert "Командный интерфейс подсистемы `Подсистема.Закупки`: изменён порядок команд в группе «Отчеты»" in joined
+    assert "Изменена роль `Роль.Снабженец`: добавлено: Объект - Новый (Объекты → Тест → Отчеты)" in joined
+    assert "<--" not in joined and "-->" not in joined, "сырые маркеры отчёта не должны попадать в сводку"
+    assert "Изменён `Реквизит - НаборКонстант` (ОбщаяФорма.ФормаКонстант → Реквизиты)" in joined
+    assert "удалено: НаборКонстант.Параметр" in joined
+    assert joined.count("Новый объект метаданных: `Отчет.Новый`") == 1
+    assert "Новый объект метаданных: `Справочник.Существующий`" not in joined, "включение существующего объекта в подсистему — не его создание"
+
+
+def test_lint_plan_allows_technical_mixed_script_words_but_not_corruption(project, capsys):
+    plan = GOOD_PLAN + "\nФункция ЕСТЬNULL и класс HTTPСоединение допустимы, а слово Cadaждый — нет; значение true допустимо.\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, code = _run(capsys, "lint-plan")
+    assert code == 1 and "Cadaждый" in out and "ЕСТЬNULL" not in out and "HTTPСоединение" not in out
+    assert "`true`" not in out
+
+
+def test_lint_plan_resolves_identifiers_from_context_md_and_warns_about_english(project, capsys):
+    (project / "context.md").write_text("Поле ЕстьПробелКурируемой и набор НаборДанныхПлан описаны в схеме.", encoding="utf-8")
+    plan = GOOD_PLAN + "\nСм. `ЕстьПробелКурируемой` и `НаборДанныхПлан`, а также `ВыдуманноеИмяПоля`. Therefore either вариант.\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "ВыдуманноеИмяПоля" in out and "ЕстьПробелКурируемой" not in out and "НаборДанныхПлан" not in out
+    assert "английские слова вне кода" in out and "either" in out
+
+
+def test_lint_plan_warns_about_defect_id_collision_with_test_documents(project, capsys):
+    plan = PIPELESS_PLAN + "\n## Данные\n\nID | Документ\n--- | ---\nД-01 | Сертификат\nД-14 | Декларация\n"
+    (project / "TEST_PLAN.md").write_text(plan, encoding="utf-8")
+    out, _ = _run(capsys, "lint-plan")
+    assert "совпадающие по написанию с ID дефектов: Д-01, Д-14" in out
+    assert "ссылка на дефект Д14" not in out
+
+
+def _plan_text(defects, tests):
+    d = "\n".join(f"{i} | Модуль | {txt} | ТЗ | {st}" for i, txt, st in defects)
+    t = "\n".join(f"{i} | Сценарий | {txt}" for i, txt in tests)
+    return ("# 1. Сводка\n\n## 1.2 Дефекты\n\nID | Модуль | Суть проблемы | Где в ТЗ | Статус\n--- | --- | --- | --- | ---\n" + d +
+            "\n\n# 3. Чек-лист\n\nID | Сценарий | Ожидаемый результат\n--- | --- | ---\n" + t + "\n")
+
+
+def test_plan_diff_detects_renumbering_status_changes_and_rewrites(tmp_path, capsys):
+    old = _plan_text(
+        [("Д-1", "Автозаполнение параметра Куратор текущим сотрудником не реализовано в схеме отчёта", "Гипотеза"),
+         ("Д-2", "Имя объекта отчёта отличается от ТЗ: нет префикса пт в названии", "Подтверждено кодом"),
+         ("Д-3", "Запрос обрезан и не видно ветвь единиц измерения для позиций без деталей", "Гипотеза")],
+        [("ТК-01", "Открыть отчёт и проверить заполненность параметра куратора"), ("ТК-02", "Проверить итоги по отделу"),
+         ("ТК-03", "Проверить роль просмотра")])
+    new = _plan_text(
+        [("Д-1", "Имя объекта отчёта отличается от ТЗ: нет префикса пт в названии", "Подтверждено кодом"),
+         ("Д-2", "Запрос обрезан и не видно ветвь единиц измерения для позиций без деталей", "Подтверждено кодом")],
+        [("ТК-01", "Открыть отчёт: параметр куратора пуст, показан весь отдел"), ("ТК-02", "Проверить итоги по отделу"),
+         ("ТК-03", "Новый тест вставлен в середину"), ("ТК-04", "Проверить роль просмотра")])
+    a, b = tmp_path / "old.md", tmp_path / "new.md"
+    a.write_text(old, encoding="utf-8")
+    b.write_text(new, encoding="utf-8")
+    out, code = _run(capsys, "plan-diff", str(a), str(b))
+    assert code == 0
+    assert "`Д-2` → `Д-1`" in out and "`Д-3` → `Д-2`" in out, "перенумерация должна быть видна"
+    assert "`Д-1` **удалён**" in out and "Автозаполнение" in out
+    assert "статус: «Гипотеза» → «Подтверждено кодом»" in out
+    assert "`ТК-03` → `ТК-04`" not in out or "Проверить роль просмотра" in out
+    assert "перенумерованы дефекты (2)" in out
+    assert "| Тест-кейсы" in out and "| 3 | 4 |" in out
+
+
+def test_plan_diff_reports_missing_file(tmp_path, capsys):
+    out, code = _run(capsys, "plan-diff", str(tmp_path / "нет.md"), str(tmp_path / "нет2.md"))
+    assert code == 1 and "файл не найден" in out
